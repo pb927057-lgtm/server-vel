@@ -1,20 +1,8 @@
 node_modules/
-build/
 dist/
-coverage/
-.DS_Store
-*.log
+data/
+test-data/
 .env*
 !.env.example
-
-# Gradle & Android
-.gradle/
-app/build/
-local.properties
-*.apk
-*.aab
-.idea/
-*.iml
-!gradle/wrapper/gradle-wrapper.jar
-
-
+*.log
+.DS_Store
