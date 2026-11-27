@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+import type { SubscriptionRuntimeStatus } from '../contracts/velContracts';
 import { inspectFirebaseAdminConfig } from './firebaseAdmin';
 import { SubscriberStatus, SuscriptorAdminRecord } from './types';
 
@@ -11,6 +12,24 @@ export interface SubscriberAccessEvaluation {
   venceEl: string | null;
   reason: string;
   shouldPersistEstado?: 'vencido' | 'suspendido';
+}
+
+export interface LiveSubscriptionLookupStore {
+  getSubscriber?: (uid: string) => Promise<SuscriptorAdminRecord | null>;
+  updateSubscriberStatus?: (uid: string, patch: Partial<SuscriptorAdminRecord>) => Promise<void>;
+}
+
+export interface PairSubscriptionVerificationResult {
+  ok: boolean;
+  statusCode: number;
+  code?:
+    | 'SUBSCRIPTION_REQUIRED'
+    | 'SUBSCRIPTION_ACCOUNT_MISMATCH'
+    | 'SUBSCRIPTION_EXPIRED'
+    | 'SUBSCRIPTION_VERIFICATION_UNAVAILABLE';
+  reason?: string;
+  subscriptionUid?: string;
+  subscriptionStatus: SubscriptionRuntimeStatus;
 }
 
 /**
@@ -95,6 +114,209 @@ export function evaluateSubscriberAccess(
   };
 }
 
+export async function resolveLiveSubscriptionStatus(
+  store: LiveSubscriptionLookupStore | null | undefined,
+  subscriptionUid: string | null | undefined,
+  now: Date = new Date()
+): Promise<SubscriptionRuntimeStatus> {
+  const cleanUid = typeof subscriptionUid === 'string' ? subscriptionUid.trim() : '';
+  if (!cleanUid) {
+    return {
+      linked: false,
+      active: false,
+      estado: 'sin_vincular',
+      venceEl: null,
+      verification: 'verified',
+      reason:
+        'Este dispositivo aún no tiene una cuenta VEL con suscripción vinculada. Inicia sesión o activa tu suscripción para emparejar y transmitir.'
+    };
+  }
+
+  if (!store?.getSubscriber) {
+    return {
+      linked: true,
+      active: false,
+      estado: 'desconocido',
+      venceEl: null,
+      verification: 'unavailable',
+      reason: 'No se pudo verificar el estado de la suscripción en el servidor.'
+    };
+  }
+
+  try {
+    const sub = await store.getSubscriber(cleanUid);
+    const evalRes = evaluateSubscriberAccess(sub, now);
+    if (!evalRes.active && evalRes.shouldPersistEstado && store.updateSubscriberStatus) {
+      try {
+        await store.updateSubscriberStatus(cleanUid, {
+          estado: evalRes.shouldPersistEstado,
+          ultimaActualizacion: now.toISOString()
+        });
+      } catch {
+        // Mejor esfuerzo; no anula el estado evaluado.
+      }
+    }
+    return {
+      linked: true,
+      active: evalRes.active,
+      estado: evalRes.estado,
+      venceEl: evalRes.venceEl,
+      reason: evalRes.reason,
+      verification: 'verified'
+    };
+  } catch {
+    return {
+      linked: true,
+      active: false,
+      estado: 'desconocido',
+      venceEl: null,
+      verification: 'unavailable',
+      reason:
+        'No se pudo comprobar tu suscripción en Firestore en este momento. Las vinculaciones locales se conservan; reintenta manualmente.'
+    };
+  }
+}
+
+export async function verifyPairSubscriptionAccess(
+  store: LiveSubscriptionLookupStore | null | undefined,
+  params: {
+    coreSubscriptionUid?: string | null;
+    terminalSubscriptionUid?: string | null;
+    linkSubscriptionUid?: string | null;
+    authorizationSubscriptionUid?: string | null;
+  },
+  now: Date = new Date()
+): Promise<PairSubscriptionVerificationResult> {
+  const coreUid =
+    typeof params.coreSubscriptionUid === 'string' ? params.coreSubscriptionUid.trim() : '';
+  const terminalUid =
+    typeof params.terminalSubscriptionUid === 'string'
+      ? params.terminalSubscriptionUid.trim()
+      : '';
+
+  if (!coreUid || !terminalUid) {
+    const reason =
+      'Tanto VEL CORE como VEL MÓVIL deben estar asociados a la misma cuenta VEL con suscripción activa para emparejar y transmitir.';
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'SUBSCRIPTION_REQUIRED',
+      reason,
+      subscriptionStatus: {
+        linked: false,
+        active: false,
+        estado: 'sin_vincular',
+        venceEl: null,
+        verification: 'verified',
+        reason
+      }
+    };
+  }
+
+  if (coreUid !== terminalUid) {
+    const reason =
+      'VEL CORE y VEL MÓVIL pertenecen a cuentas VEL distintas. Vincula ambos teléfonos con la misma suscripción.';
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'SUBSCRIPTION_ACCOUNT_MISMATCH',
+      reason,
+      subscriptionStatus: {
+        linked: true,
+        active: false,
+        estado: 'conflicto_cuenta',
+        venceEl: null,
+        verification: 'verified',
+        reason
+      }
+    };
+  }
+
+  if (params.linkSubscriptionUid !== undefined) {
+    const linkUid =
+      typeof params.linkSubscriptionUid === 'string' ? params.linkSubscriptionUid.trim() : '';
+    if (!linkUid || linkUid !== coreUid) {
+      const reason =
+        'La vinculación no coincide con la cuenta autorizada actual de ambos dispositivos.';
+      return {
+        ok: false,
+        statusCode: 403,
+        code: 'SUBSCRIPTION_ACCOUNT_MISMATCH',
+        reason,
+        subscriptionStatus: {
+          linked: true,
+          active: false,
+          estado: 'conflicto_cuenta',
+          venceEl: null,
+          verification: 'verified',
+          reason
+        }
+      };
+    }
+  }
+
+  if (params.authorizationSubscriptionUid !== undefined) {
+    const authUid =
+      typeof params.authorizationSubscriptionUid === 'string'
+        ? params.authorizationSubscriptionUid.trim()
+        : '';
+    if (!authUid || authUid !== coreUid) {
+      const reason =
+        'La autorización operativa no coincide con la cuenta autorizada actual de ambos dispositivos.';
+      return {
+        ok: false,
+        statusCode: 403,
+        code: 'SUBSCRIPTION_ACCOUNT_MISMATCH',
+        reason,
+        subscriptionStatus: {
+          linked: true,
+          active: false,
+          estado: 'conflicto_cuenta',
+          venceEl: null,
+          verification: 'verified',
+          reason
+        }
+      };
+    }
+  }
+
+  const subscriptionStatus = await resolveLiveSubscriptionStatus(store, coreUid, now);
+
+  if (subscriptionStatus.verification === 'unavailable') {
+    return {
+      ok: false,
+      statusCode: 503,
+      code: 'SUBSCRIPTION_VERIFICATION_UNAVAILABLE',
+      reason: subscriptionStatus.reason,
+      subscriptionUid: coreUid,
+      subscriptionStatus
+    };
+  }
+
+  if (!subscriptionStatus.active) {
+    const code =
+      subscriptionStatus.estado === 'pendiente_pago' ||
+      subscriptionStatus.estado === 'no_registrado'
+        ? 'SUBSCRIPTION_REQUIRED'
+        : 'SUBSCRIPTION_EXPIRED';
+    return {
+      ok: false,
+      statusCode: 403,
+      code,
+      reason: subscriptionStatus.reason,
+      subscriptionUid: coreUid,
+      subscriptionStatus
+    };
+  }
+
+  return {
+    ok: true,
+    statusCode: 200,
+    subscriptionUid: coreUid,
+    subscriptionStatus
+  };
+}
+
 /**
  * Resuelve un secreto HMAC estable en servidor sin exigir variables de entorno adicionales.
  */
@@ -120,15 +342,21 @@ export function resolveSubscriptionSigningSecret(): string | null {
   return null;
 }
 
+export interface CreateSubscriptionPassOptions {
+  deviceId?: string;
+  jti?: string;
+}
+
 /**
- * Emite un pase de activación firmado (HMAC-SHA256) que vincula la instalación PWA
- * con el UID del suscriptor en Firestore sin exponer correo ni datos personales.
+ * Emite un pase de activación firmado (HMAC-SHA256) con expiración, jti anti-repetición
+ * y vinculación opcional a un dispositivo específico.
  */
 export function createSubscriptionPass(
   uid: string,
   now: Date = new Date(),
   ttlMs: number = DEFAULT_SUBSCRIPTION_PASS_TTL_MS,
-  secretOverride?: string
+  secretOverride?: string,
+  options?: CreateSubscriptionPassOptions
 ): string | null {
   const cleanUid = String(uid || '').trim();
   if (!cleanUid) return null;
@@ -136,35 +364,72 @@ export function createSubscriptionPass(
   const secret = secretOverride || resolveSubscriptionSigningSecret();
   if (!secret) return null;
 
-  const payloadObj = {
+  const jti = String(options?.jti || crypto.randomUUID()).trim();
+  const cleanDeviceId = options?.deviceId ? String(options.deviceId).trim() : '';
+
+  const payloadObj: Record<string, any> = {
     u: cleanUid,
+    jti,
     exp: now.getTime() + ttlMs
   };
+  if (cleanDeviceId) {
+    payloadObj.did = cleanDeviceId;
+  }
+
   const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
   const sigB64 = crypto.createHmac('sha256', secret).update(payloadB64).digest('base64url');
   return `${payloadB64}.${sigB64}`;
 }
 
+export interface VerifySubscriptionPassResult {
+  valid: boolean;
+  uid?: string;
+  jti?: string;
+  deviceId?: string;
+  expiresAt?: number;
+  code?:
+    | 'INVALID_FORMAT'
+    | 'NO_SECRET'
+    | 'INVALID_SIGNATURE'
+    | 'INVALID_PAYLOAD'
+    | 'EXPIRED'
+    | 'PASS_DEVICE_MISMATCH';
+  reason?: string;
+}
+
 export function verifySubscriptionPass(
   token: string,
   now: Date = new Date(),
-  secretOverride?: string
-): { valid: boolean; uid?: string; reason?: string } {
+  secretOverride?: string,
+  expectedDeviceId?: string
+): VerifySubscriptionPassResult {
   const raw = String(token || '').trim();
   const dotIdx = raw.indexOf('.');
   if (!raw || dotIdx <= 0) {
-    return { valid: false, reason: 'Formato de pase de activación inválido.' };
+    return {
+      valid: false,
+      code: 'INVALID_FORMAT',
+      reason: 'Formato de pase de activación inválido.'
+    };
   }
 
   const secret = secretOverride || resolveSubscriptionSigningSecret();
   if (!secret) {
-    return { valid: false, reason: 'No hay secreto de servidor disponible para validar el pase de suscripción.' };
+    return {
+      valid: false,
+      code: 'NO_SECRET',
+      reason: 'No hay secreto de servidor disponible para validar el pase de suscripción.'
+    };
   }
 
   const payloadB64 = raw.slice(0, dotIdx);
   const sigB64 = raw.slice(dotIdx + 1);
   if (!payloadB64 || !sigB64) {
-    return { valid: false, reason: 'Pase de activación incompleto.' };
+    return {
+      valid: false,
+      code: 'INVALID_FORMAT',
+      reason: 'Pase de activación incompleto.'
+    };
   }
 
   const expectedSigB64 = crypto.createHmac('sha256', secret).update(payloadB64).digest('base64url');
@@ -172,21 +437,53 @@ export function verifySubscriptionPass(
   const expectedBuf = Buffer.from(expectedSigB64);
 
   if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
-    return { valid: false, reason: 'Firma de pase de activación inválida.' };
+    return {
+      valid: false,
+      code: 'INVALID_SIGNATURE',
+      reason: 'Firma de pase de activación inválida.'
+    };
   }
 
   try {
     const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
     const uid = typeof parsed?.u === 'string' ? parsed.u.trim() : '';
+    const jti = typeof parsed?.jti === 'string' ? parsed.jti.trim() : '';
+    const deviceId = typeof parsed?.did === 'string' ? parsed.did.trim() : undefined;
     const exp = Number(parsed?.exp || 0);
-    if (!uid || !Number.isFinite(exp)) {
-      return { valid: false, reason: 'Contenido del pase de activación inválido.' };
+
+    if (!uid || !jti || jti.length < 8 || !Number.isFinite(exp) || exp <= 0) {
+      return {
+        valid: false,
+        code: 'INVALID_PAYLOAD',
+        reason: 'Contenido del pase de activación inválido.'
+      };
     }
+
     if (now.getTime() > exp) {
-      return { valid: false, reason: 'El pase de activación expiró. Vuelve a abrir VEL desde Blogger.' };
+      return {
+        valid: false,
+        code: 'EXPIRED',
+        reason: 'El pase de activación expiró. Vuelve a abrir VEL desde Blogger.'
+      };
     }
-    return { valid: true, uid };
+
+    if (deviceId) {
+      const cleanExpected = expectedDeviceId ? expectedDeviceId.trim() : '';
+      if (!cleanExpected || deviceId !== cleanExpected) {
+        return {
+          valid: false,
+          code: 'PASS_DEVICE_MISMATCH',
+          reason: 'El pase de activación está emitido para otro dispositivo.'
+        };
+      }
+    }
+
+    return { valid: true, uid, jti, deviceId, expiresAt: exp };
   } catch {
-    return { valid: false, reason: 'No se pudo decodificar el pase de activación.' };
+    return {
+      valid: false,
+      code: 'INVALID_PAYLOAD',
+      reason: 'No se pudo decodificar el pase de activación.'
+    };
   }
 }
