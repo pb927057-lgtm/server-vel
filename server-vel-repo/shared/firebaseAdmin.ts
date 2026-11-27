@@ -305,7 +305,7 @@ export function inspectFirebaseAdminConfig(
         ok: false,
         reason: 'incomplete_env',
         missingVariables: missing,
-        error: `Configuración incompleta de Firebase Admin en Netlify: falta definir ${missing.join(', ')}.`
+        error: `Configuración incompleta de Firebase Admin en el servidor Relay: falta definir ${missing.join(', ')}.`
       };
     }
 
@@ -335,7 +335,7 @@ export function inspectFirebaseAdminConfig(
     reason: 'missing_env',
     missingVariables: ['FIREBASE_SERVICE_ACCOUNT'],
     error:
-      'Variables de entorno faltantes en Netlify: falta configurar FIREBASE_SERVICE_ACCOUNT (o FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY).'
+      'Variables de entorno faltantes en el servidor Relay: falta configurar FIREBASE_SERVICE_ACCOUNT (o FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY).'
   };
 }
 
@@ -355,7 +355,7 @@ export function getFirebaseAdminPendingConfigResponse(
       missingVariables: diag.missingVariables,
       error:
         diag.error ||
-        'Configuración de Firebase Admin SDK pendiente o inválida en Netlify.'
+        'Configuración de Firebase Admin SDK pendiente o inválida en el servidor Relay.'
     };
   }
 
@@ -364,7 +364,7 @@ export function getFirebaseAdminPendingConfigResponse(
     configReason: 'missing_env',
     missingVariables: ['FIREBASE_SERVICE_ACCOUNT'],
     error:
-      'Variables de entorno faltantes en Netlify: falta configurar FIREBASE_SERVICE_ACCOUNT (o FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY).'
+      'Variables de entorno faltantes en el servidor Relay: falta configurar FIREBASE_SERVICE_ACCOUNT (o FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY).'
   };
 }
 
@@ -464,7 +464,7 @@ export async function verifyUserTokenStrict(authHeader?: string): Promise<TokenV
       err instanceof FirebaseAdminConfigError ? err.missingVariables : [];
     const safeMsg =
       err?.message ||
-      'Error de configuración de Firebase Admin SDK en Netlify.';
+      'Error de configuración de Firebase Admin SDK en el servidor Relay.';
 
     console.warn('Error de configuración Firebase Admin SDK:', safeMsg);
     return {
