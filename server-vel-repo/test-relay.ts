@@ -142,12 +142,23 @@ async function runAllRelayTests() {
     deviceStore: db.store,
     verifyToken,
     hasDbCredentials: () => true,
-    allowedOrigins: ['https://proyecto-vel.netlify.app'],
+    allowedOrigins: ['https://vel-core-cloudflare-01.pb927057.workers.dev'],
     heartbeatIntervalMs: 60_000
   });
   const port = await server.start();
   const serverUrl = `ws://127.0.0.1:${port}`;
-  const validHeaders = { Origin: 'https://proyecto-vel.netlify.app' };
+  const validHeaders = { Origin: 'https://vel-core-cloudflare-01.pb927057.workers.dev' };
+
+  const activeSubUid = 'sub-relay-active-1';
+  db.subscribers.set(activeSubUid, {
+    uid: activeSubUid,
+    email: 'relay-activo@vel.com',
+    estado: 'activo',
+    plan: 'Suscripción mensual VEL',
+    modalidadComercial: 'manual_30d',
+    fechaAlta: new Date(Date.now() - 5 * 86_400_000).toISOString(),
+    venceEl: new Date(Date.now() + 25 * 86_400_000).toISOString()
+  });
 
   const coreMat = await generateDeviceCryptoMaterial('CORE');
   const termMat = await generateDeviceCryptoMaterial('TERMINAL');
@@ -163,6 +174,7 @@ async function runAllRelayTests() {
     status: 'registered',
     activeLinkId: null,
     pairedPeerDeviceId: null,
+    subscriptionUid: activeSubUid,
     createdAt: nowIso,
     lastSeenAt: nowIso,
     updatedAt: nowIso,
@@ -179,6 +191,7 @@ async function runAllRelayTests() {
     status: 'registered',
     activeLinkId: null,
     pairedPeerDeviceId: null,
+    subscriptionUid: activeSubUid,
     createdAt: nowIso,
     lastSeenAt: nowIso,
     updatedAt: nowIso,
@@ -393,7 +406,7 @@ async function runAllRelayTests() {
       deviceStore: db.store,
       verifyToken,
       hasDbCredentials: () => true,
-      allowedOrigins: ['https://proyecto-vel.netlify.app'],
+      allowedOrigins: ['https://vel-core-cloudflare-01.pb927057.workers.dev'],
       heartbeatIntervalMs: 60_000
     });
     const port2 = await server2.start();
@@ -511,7 +524,7 @@ async function runAllRelayTests() {
       deviceStore: subDb.store,
       verifyToken,
       hasDbCredentials: () => true,
-      allowedOrigins: ['https://proyecto-vel.netlify.app'],
+      allowedOrigins: ['https://vel-core-cloudflare-01.pb927057.workers.dev'],
       heartbeatIntervalMs: 60_000
     });
     const port3 = await server3.start();
@@ -589,7 +602,7 @@ async function runAllRelayTests() {
         );
       }),
       2000,
-      'Entrega automática tras renovar suscripción'
+      'Entrega manual tras renovar suscripción'
     );
     if (!deliveredAfterRenew) throw new Error('Relay no reactivó el envío tras renovar suscripción');
 
@@ -600,7 +613,7 @@ async function runAllRelayTests() {
     if (fs.existsSync(testDataDir)) {
       fs.rmSync(testDataDir, { recursive: true, force: true });
     }
-    console.log(' -> PASÓ: Suscripción vencida pausa Relay sin revocar y se reactiva automáticamente al pagar.');
+    console.log(' -> PASÓ: Suscripción vencida pausa Relay sin revocar y se reactiva al renovar.');
     console.log('\n=== RESULTADO FINAL: TODAS LAS PRUEBAS DE server-vel/test-relay.ts PASARON ===\n');
   } finally {
     try {

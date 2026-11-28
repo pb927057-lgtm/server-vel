@@ -19,7 +19,8 @@ import {
   verifyPeerCommunicationAuthorization
 } from './shared/deviceAuthService';
 import {
-  evaluateSubscriberAccess
+  resolveLiveSubscriptionStatus,
+  verifyPairSubscriptionAccess
 } from './shared/subscriptionAccess';
 import type {
   AuthorizationRecord as FirestoreAuthorizationRecord,
@@ -85,18 +86,6 @@ interface EphemeralPairingOffer {
   terminalConfirmedSas?: boolean;
 }
 
-interface CachedPeerAuth {
-  linkId: string;
-  subscriptionUid?: string | null;
-  authorized: boolean;
-  expiresAt: number;
-}
-
-interface CachedSubscriptionStatus {
-  status: SubscriptionRuntimeStatus;
-  expiresAt: number;
-}
-
 export interface VelRelayServerOptions {
   port?: number;
   storageDir?: string;
@@ -121,9 +110,6 @@ const DEFAULT_HEARTBEAT_MS = 30_000;
 const DEFAULT_DEDUPE_TTL_MS = 10 * 60_000;
 const DEFAULT_CLOCK_SKEW_MS = 120_000;
 const MAX_PAIRING_TTL_MS = 5 * 60_000;
-const AUTH_CACHE_TTL_MS = 30_000;
-const SUBSCRIPTION_ACTIVE_CACHE_TTL_MS = 60_000;
-const SUBSCRIPTION_EXPIRED_CACHE_TTL_MS = 10_000;
 
 function normalizeOrigin(raw: string): string {
   return raw.trim().toLowerCase().replace(/\/+$/, '');
@@ -191,8 +177,6 @@ export class VelRelayServer {
   private socketToDeviceId = new WeakMap<WebSocket, string>();
   private pendingChallenges = new WeakMap<WebSocket, PendingChallengeState>();
   private seenOperationIds = new Map<string, number>();
-  private peerAuthCache = new Map<string, CachedPeerAuth>();
-  private subscriptionCache = new Map<string, CachedSubscriptionStatus>();
 
   private authorizations = new Map<string, AuthorizationRecord>();
   private revocations = new Map<string, RevocationRecord>();
@@ -244,8 +228,7 @@ export class VelRelayServer {
 
     if (!this.allowedOrigins && (process.env.RENDER === 'true' || Boolean(process.env.RENDER_SERVICE_ID))) {
       this.allowedOrigins = new Set([
-        'https://legendary-pasca-bf280b.netlify.app',
-        'https://proyecto-vel.netlify.app'
+        'https://vel-core-cloudflare-01.pb927057.workers.dev'
       ]);
     }
 
@@ -280,58 +263,102 @@ export class VelRelayServer {
     }
   }
 
-  private invalidateAuthCacheForDevice(deviceId: string) {
-    for (const key of this.peerAuthCache.keys()) {
-      if (key.includes(deviceId)) {
-        this.peerAuthCache.delete(key);
-      }
-    }
-  }
-
   private async checkSubscriptionAccess(
     store: DeviceTransactionStore | null,
-    subscriptionUid?: string | null,
-    forceFresh = false
+    subscriptionUid?: string | null
   ): Promise<SubscriptionRuntimeStatus> {
-    const cleanSubUid = subscriptionUid ? String(subscriptionUid).trim() : '';
-    if (!cleanSubUid || !store?.getSubscriber) {
-      return { linked: false, active: true };
-    }
+    return resolveLiveSubscriptionStatus(store, subscriptionUid, new Date());
+  }
 
-    const nowMs = Date.now();
-    if (!forceFresh) {
-      const cached = this.subscriptionCache.get(cleanSubUid);
-      if (cached && nowMs <= cached.expiresAt) {
-        return cached.status;
-      }
-    }
+  private async revalidateConnectedClients(): Promise<void> {
+    const store = this.getDeviceStore();
+    if (!store) return;
 
-    try {
-      const subData = await store.getSubscriber(cleanSubUid);
-      const evaluation = evaluateSubscriberAccess(subData, new Date(nowMs));
-
-      if (!evaluation.active && evaluation.shouldPersistEstado && store.updateSubscriberStatus && subData) {
-        store.updateSubscriberStatus(cleanSubUid, { estado: evaluation.shouldPersistEstado }).catch(() => {});
+    const now = new Date();
+    for (const [deviceId, client] of Array.from(this.clients.entries())) {
+      if (!client.authenticated || client.ws.readyState !== WebSocket.OPEN) {
+        continue;
       }
 
-      const status: SubscriptionRuntimeStatus = {
-        linked: true,
-        active: evaluation.active,
-        estado: evaluation.estado,
-        venceEl: evaluation.venceEl,
-        reason: evaluation.reason
-      };
+      try {
+        if (client.activeLinkId && client.pairedPeerDeviceId) {
+          const authCheck = await verifyPeerCommunicationAuthorization(
+            store,
+            deviceId,
+            client.pairedPeerDeviceId
+          );
+          if (authCheck.reasonCode === 'DEVICE_REVOKED') {
+            this.sendJson(client.ws, {
+              type: 'REVOCATION_NOTICE',
+              message: 'Este dispositivo fue desvinculado en VEL CORE.',
+              timestamp: Date.now()
+            });
+            try {
+              client.ws.close(4003, 'Device revoked');
+            } catch {}
+            continue;
+          }
 
-      this.subscriptionCache.set(cleanSubUid, {
-        status,
-        expiresAt:
-          nowMs + (status.active ? SUBSCRIPTION_ACTIVE_CACHE_TTL_MS : SUBSCRIPTION_EXPIRED_CACHE_TTL_MS)
-      });
-      return status;
-    } catch (err: any) {
-      this.logEvent('SUBSCRIPTION_CHECK_ERROR', { message: err?.message || 'unknown' });
-      // Ante fallo transitorio de lectura, no revocamos ni bloqueamos erróneamente un vínculo legítimo.
-      return { linked: true, active: true };
+          if (authCheck.authorized && authCheck.device && authCheck.peerDevice) {
+            const pairSub = await verifyPairSubscriptionAccess(
+              store,
+              {
+                coreSubscriptionUid: authCheck.device.subscriptionUid,
+                terminalSubscriptionUid: authCheck.peerDevice.subscriptionUid,
+                linkSubscriptionUid: authCheck.link?.subscriptionUid,
+                authorizationSubscriptionUid: authCheck.authorization?.subscriptionUid
+              },
+              now
+            );
+            client.subscriptionUid = pairSub.subscriptionUid ?? client.subscriptionUid ?? null;
+            if (client.ws.readyState === WebSocket.OPEN) {
+              this.sendJson(client.ws, {
+                type: 'SUBSCRIPTION_STATUS',
+                subscriptionStatus: pairSub.subscriptionStatus,
+                timestamp: Date.now()
+              });
+            }
+          } else {
+            const subStatus = await resolveLiveSubscriptionStatus(
+              store,
+              authCheck.device?.subscriptionUid ?? client.subscriptionUid ?? null,
+              now
+            );
+            if (client.ws.readyState === WebSocket.OPEN) {
+              this.sendJson(client.ws, {
+                type: 'SUBSCRIPTION_STATUS',
+                subscriptionStatus: subStatus,
+                timestamp: Date.now()
+              });
+            }
+          }
+        } else {
+          const selfCheck = await verifyPeerCommunicationAuthorization(store, deviceId);
+          if (selfCheck.reasonCode === 'DEVICE_REVOKED') {
+            this.sendJson(client.ws, {
+              type: 'REVOCATION_NOTICE',
+              message: 'Este dispositivo fue desvinculado en VEL CORE.',
+              timestamp: Date.now()
+            });
+            try {
+              client.ws.close(4003, 'Device revoked');
+            } catch {}
+            continue;
+          }
+          const resolvedUid = selfCheck.device?.subscriptionUid ?? client.subscriptionUid ?? null;
+          client.subscriptionUid = resolvedUid;
+          const subStatus = await resolveLiveSubscriptionStatus(store, resolvedUid, now);
+          if (client.ws.readyState === WebSocket.OPEN) {
+            this.sendJson(client.ws, {
+              type: 'SUBSCRIPTION_STATUS',
+              subscriptionStatus: subStatus,
+              timestamp: Date.now()
+            });
+          }
+        }
+      } catch {
+        // Ante error transitorio de lectura, no desconectar ni revocar.
+      }
     }
   }
 
@@ -344,16 +371,6 @@ export class VelRelayServer {
     for (const [opKey, seenAt] of this.seenOperationIds.entries()) {
       if (now - seenAt > this.options.operationDedupeTtlMs) {
         this.seenOperationIds.delete(opKey);
-      }
-    }
-    for (const [cacheKey, entry] of this.peerAuthCache.entries()) {
-      if (now > entry.expiresAt) {
-        this.peerAuthCache.delete(cacheKey);
-      }
-    }
-    for (const [subKey, entry] of this.subscriptionCache.entries()) {
-      if (now > entry.expiresAt) {
-        this.subscriptionCache.delete(subKey);
       }
     }
     if (this.seenOperationIds.size > 10_000) {
@@ -550,6 +567,7 @@ export class VelRelayServer {
           }
         }
         this.pruneExpiredState();
+        void this.revalidateConnectedClients();
       }, this.options.heartbeatIntervalMs);
 
       this.server.listen(this.port, () => {
@@ -619,8 +637,6 @@ export class VelRelayServer {
     this.clients.clear();
     this.pairingOffers.clear();
     this.seenOperationIds.clear();
-    this.peerAuthCache.clear();
-    this.subscriptionCache.clear();
 
     return new Promise((resolve) => {
       if (this.wss) {
@@ -856,8 +872,30 @@ export class VelRelayServer {
       } catch {}
     }
 
+    let peerDeviceForAuth: DeviceRecord | null = null;
+    if (activeLink && pairedPeerDeviceId) {
+      try {
+        const peerAuth = await verifyPeerCommunicationAuthorization(store, pairedPeerDeviceId);
+        peerDeviceForAuth = peerAuth.device || null;
+      } catch {}
+    }
+
     const resolvedSubUid = device.subscriptionUid || activeLink?.subscriptionUid || null;
-    const subscriptionStatus = await this.checkSubscriptionAccess(store, resolvedSubUid, true);
+    const subscriptionStatus: SubscriptionRuntimeStatus =
+      activeLink && pairedPeerDeviceId
+        ? (
+            await verifyPairSubscriptionAccess(
+              store,
+              {
+                coreSubscriptionUid: device.subscriptionUid,
+                terminalSubscriptionUid: peerDeviceForAuth?.subscriptionUid ?? null,
+                linkSubscriptionUid: activeLink.subscriptionUid,
+                authorizationSubscriptionUid: activeAuth?.subscriptionUid
+              },
+              new Date()
+            )
+          ).subscriptionStatus
+        : await this.checkSubscriptionAccess(store, resolvedSubUid);
 
     const connection: ClientConnection = {
       ws,
@@ -888,6 +926,20 @@ export class VelRelayServer {
       subActive: subscriptionStatus.active
     });
 
+    let corePublicKeyForLink = activeLink?.corePublicKeySpkiBase64 || null;
+    let terminalPublicKeyForLink = activeLink?.terminalPublicKeySpkiBase64 || null;
+    if (activeLink && pairedPeerDeviceId && (!corePublicKeyForLink || !terminalPublicKeyForLink)) {
+      if (peerDeviceForAuth?.publicKeySpkiBase64) {
+        if (role === 'CORE') {
+          corePublicKeyForLink = device.publicKeySpkiBase64;
+          terminalPublicKeyForLink = peerDeviceForAuth.publicKeySpkiBase64;
+        } else {
+          corePublicKeyForLink = peerDeviceForAuth.publicKeySpkiBase64;
+          terminalPublicKeyForLink = device.publicKeySpkiBase64;
+        }
+      }
+    }
+
     this.sendJson(ws, {
       type: 'AUTH_SUCCESS',
       deviceId,
@@ -901,7 +953,9 @@ export class VelRelayServer {
         ? {
             linkId: activeLink.linkId,
             coreDeviceId: activeLink.coreDeviceId,
-            terminalDeviceId: activeLink.terminalDeviceId
+            terminalDeviceId: activeLink.terminalDeviceId,
+            corePublicKeySpkiBase64: corePublicKeyForLink,
+            terminalPublicKeySpkiBase64: terminalPublicKeyForLink
           }
         : null,
       timestamp: Date.now()
@@ -930,20 +984,46 @@ export class VelRelayServer {
     }
 
     const store = this.getDeviceStore();
-    if (store) {
-      const coreAuth = await verifyPeerCommunicationAuthorization(store, sender.deviceId);
-      const effectiveSubUid = coreAuth.device?.subscriptionUid || sender.subscriptionUid || null;
-      sender.subscriptionUid = effectiveSubUid;
-      const subStatus = await this.checkSubscriptionAccess(store, effectiveSubUid, true);
-      if (subStatus.linked && !subStatus.active) {
-        this.sendJson(ws, {
-          type: 'PAIRING_ERROR',
-          error: 'SUBSCRIPTION_EXPIRED',
-          message: subStatus.reason || 'Tu suscripción mensual venció. Renueva en Blogger con Mercado Pago para vincular tus teléfonos.',
-          subscriptionStatus: subStatus
-        });
-        return;
-      }
+    if (!store) {
+      this.sendJson(ws, {
+        type: 'PAIRING_ERROR',
+        error: 'SERVER_CONFIG_PENDING',
+        message: 'Firestore no configurado en Relay.'
+      });
+      return;
+    }
+
+    const coreAuth = await verifyPeerCommunicationAuthorization(store, sender.deviceId);
+    if (!coreAuth.authorized || !coreAuth.device) {
+      this.sendJson(ws, {
+        type: 'PAIRING_ERROR',
+        error: 'DEVICE_NOT_ELIGIBLE',
+        message: 'El dispositivo VEL CORE no está habilitado para emparejar.'
+      });
+      return;
+    }
+
+    const effectiveSubUid = coreAuth.device.subscriptionUid || null;
+    sender.subscriptionUid = effectiveSubUid;
+    const subStatus = await this.checkSubscriptionAccess(store, effectiveSubUid);
+    if (!subStatus.active) {
+      const errorCode =
+        subStatus.verification === 'unavailable'
+          ? 'SUBSCRIPTION_VERIFICATION_UNAVAILABLE'
+          : !subStatus.linked ||
+            subStatus.estado === 'pendiente_pago' ||
+            subStatus.estado === 'no_registrado'
+          ? 'SUBSCRIPTION_REQUIRED'
+          : 'SUBSCRIPTION_EXPIRED';
+      this.sendJson(ws, {
+        type: 'PAIRING_ERROR',
+        error: errorCode,
+        message:
+          subStatus.reason ||
+          'Se requiere una suscripción activa para generar un código de emparejamiento.',
+        subscriptionStatus: subStatus
+      });
+      return;
     }
 
     const code = String(msg.code || '').trim().toUpperCase();
@@ -1050,9 +1130,11 @@ export class VelRelayServer {
       return;
     }
 
-    const claimerCheck = await verifyPeerCommunicationAuthorization(store, sender.deviceId);
-    const coreCheck = await verifyPeerCommunicationAuthorization(store, offer.initiatorDeviceId);
-    if (!claimerCheck.authorized || !coreCheck.authorized) {
+    const [claimerCheck, coreCheck] = await Promise.all([
+      verifyPeerCommunicationAuthorization(store, sender.deviceId),
+      verifyPeerCommunicationAuthorization(store, offer.initiatorDeviceId)
+    ]);
+    if (!claimerCheck.authorized || !claimerCheck.device || !coreCheck.authorized || !coreCheck.device) {
       this.sendJson(ws, {
         type: 'PAIRING_ERROR',
         error: 'DEVICE_NOT_ELIGIBLE',
@@ -1061,18 +1143,22 @@ export class VelRelayServer {
       return;
     }
 
-    const resolvedPairingSubUid =
-      coreCheck.device?.subscriptionUid ||
-      claimerCheck.device?.subscriptionUid ||
-      sender.subscriptionUid ||
-      null;
-    const pairingSubStatus = await this.checkSubscriptionAccess(store, resolvedPairingSubUid, true);
-    if (pairingSubStatus.linked && !pairingSubStatus.active) {
+    const pairSubCheck = await verifyPairSubscriptionAccess(
+      store,
+      {
+        coreSubscriptionUid: coreCheck.device.subscriptionUid,
+        terminalSubscriptionUid: claimerCheck.device.subscriptionUid
+      },
+      new Date()
+    );
+    if (!pairSubCheck.ok || !pairSubCheck.subscriptionUid) {
       this.sendJson(ws, {
         type: 'PAIRING_ERROR',
-        error: 'SUBSCRIPTION_EXPIRED',
-        message: pairingSubStatus.reason || 'Tu suscripción mensual venció. Renueva en Blogger con Mercado Pago para vincular tus teléfonos.',
-        subscriptionStatus: pairingSubStatus
+        error: pairSubCheck.code || 'SUBSCRIPTION_REQUIRED',
+        message:
+          pairSubCheck.reason ||
+          'Tanto VEL CORE como VEL MÓVIL requieren una suscripción activa de la misma cuenta para emparejarse.',
+        subscriptionStatus: pairSubCheck.subscriptionStatus
       });
       return;
     }
@@ -1093,28 +1179,29 @@ export class VelRelayServer {
         this.sendJson(ws, {
           type: 'PAIRING_ERROR',
           error: confirmOutcome.code || 'PAIRING_PERSIST_FAILED',
-          message: confirmOutcome.reason || 'No se pudo completar la conexión entre los teléfonos.'
+          message: confirmOutcome.reason || 'No se pudo completar la conexión entre los teléfonos.',
+          ...(confirmOutcome.subscriptionStatus
+            ? { subscriptionStatus: confirmOutcome.subscriptionStatus }
+            : {})
         });
         return;
       }
 
       this.pairingOffers.delete(cleanCode);
-      this.invalidateAuthCacheForDevice(offer.initiatorDeviceId);
-      this.invalidateAuthCacheForDevice(sender.deviceId);
 
-      const finalSubUid = confirmOutcome.link.subscriptionUid || resolvedPairingSubUid || null;
+      const finalSubUid = confirmOutcome.link.subscriptionUid || pairSubCheck.subscriptionUid;
       const coreClient = this.clients.get(offer.initiatorDeviceId);
       if (coreClient) {
         coreClient.activeLinkId = confirmOutcome.link.linkId;
         coreClient.pairedPeerDeviceId = sender.deviceId;
-        if (finalSubUid) coreClient.subscriptionUid = finalSubUid;
+        coreClient.subscriptionUid = finalSubUid;
       }
 
       const termClient = this.clients.get(sender.deviceId);
       if (termClient) {
         termClient.activeLinkId = confirmOutcome.link.linkId;
         termClient.pairedPeerDeviceId = offer.initiatorDeviceId;
-        if (finalSubUid) termClient.subscriptionUid = finalSubUid;
+        termClient.subscriptionUid = finalSubUid;
       }
 
       const confirmedPayload = {
@@ -1122,6 +1209,7 @@ export class VelRelayServer {
         code: cleanCode,
         link: confirmOutcome.link,
         authorization: confirmOutcome.authorization,
+        subscriptionStatus: confirmOutcome.subscriptionStatus || pairSubCheck.subscriptionStatus,
         peerOnline: true,
         timestamp: Date.now()
       };
@@ -1238,7 +1326,10 @@ export class VelRelayServer {
       const errPayload = {
         type: 'PAIRING_ERROR',
         error: confirmOutcome.code || 'PAIRING_PERSIST_FAILED',
-        message: confirmOutcome.reason || 'No se pudo persistir la vinculación.'
+        message: confirmOutcome.reason || 'No se pudo persistir la vinculación.',
+        ...(confirmOutcome.subscriptionStatus
+          ? { subscriptionStatus: confirmOutcome.subscriptionStatus }
+          : {})
       };
       if (offer.ws.readyState === WebSocket.OPEN) this.sendJson(offer.ws, errPayload);
       if (offer.claimerWs && offer.claimerWs.readyState === WebSocket.OPEN) this.sendJson(offer.claimerWs, errPayload);
@@ -1246,19 +1337,19 @@ export class VelRelayServer {
     }
 
     this.pairingOffers.delete(cleanCode);
-    this.invalidateAuthCacheForDevice(offer.initiatorDeviceId);
-    this.invalidateAuthCacheForDevice(offer.claimerDeviceId);
 
     const coreClient = this.clients.get(offer.initiatorDeviceId);
     if (coreClient) {
       coreClient.activeLinkId = confirmOutcome.link.linkId;
       coreClient.pairedPeerDeviceId = offer.claimerDeviceId;
+      coreClient.subscriptionUid = confirmOutcome.link.subscriptionUid || null;
     }
 
     const termClient = this.clients.get(offer.claimerDeviceId);
     if (termClient) {
       termClient.activeLinkId = confirmOutcome.link.linkId;
       termClient.pairedPeerDeviceId = offer.initiatorDeviceId;
+      termClient.subscriptionUid = confirmOutcome.link.subscriptionUid || null;
     }
 
     const confirmedPayload = {
@@ -1266,6 +1357,7 @@ export class VelRelayServer {
       code: cleanCode,
       link: confirmOutcome.link,
       authorization: confirmOutcome.authorization,
+      subscriptionStatus: confirmOutcome.subscriptionStatus,
       peerOnline: true,
       timestamp: Date.now()
     };
@@ -1330,95 +1422,112 @@ export class VelRelayServer {
       return;
     }
 
-    const cacheKey = `${senderId}|${recipientId}|${linkId}`;
-    const cached = this.peerAuthCache.get(cacheKey);
     const now = Date.now();
     const store = this.getDeviceStore();
-    let effectiveSubscriptionUid: string | null = cached?.subscriptionUid || sender.subscriptionUid || null;
-
-    if (!cached || now > cached.expiresAt) {
-      if (!store) {
-        this.sendJson(ws, { type: 'ERROR', error: 'SERVER_CONFIG_PENDING', operationId });
-        return;
-      }
-
-      const authCheck = await verifyPeerCommunicationAuthorization(store, senderId, recipientId);
-      if (!authCheck.authorized || !authCheck.link || authCheck.link.linkId !== linkId) {
-        this.logEvent('RELAY_DATA_REJECTED_UNAUTH', {
-          senderId,
-          recipientId,
-          reason: authCheck.reasonCode
-        });
-
-        if (authCheck.reasonCode === 'DEVICE_REVOKED') {
-          this.sendJson(ws, {
-            type: 'REVOCATION_NOTICE',
-            message: 'Este dispositivo fue desvinculado en VEL CORE.',
-            timestamp: Date.now()
-          });
-          ws.close(4003, 'Device revoked');
-          return;
-        }
-
-        this.sendJson(ws, {
-          type: 'DELIVERY_FAILED',
-          operationId,
-          recipientId,
-          reason: authCheck.reasonCode || 'UNAUTHORIZED',
-          message: 'No existe autorización activa entre ambos teléfonos.'
-        });
-        return;
-      }
-
-      effectiveSubscriptionUid =
-        authCheck.link.subscriptionUid ||
-        authCheck.device?.subscriptionUid ||
-        authCheck.peerDevice?.subscriptionUid ||
-        sender.subscriptionUid ||
-        null;
-      sender.subscriptionUid = effectiveSubscriptionUid;
-
-      this.peerAuthCache.set(cacheKey, {
-        linkId,
-        subscriptionUid: effectiveSubscriptionUid,
-        authorized: true,
-        expiresAt: now + AUTH_CACHE_TTL_MS
-      });
+    if (!store) {
+      this.sendJson(ws, { type: 'ERROR', error: 'SERVER_CONFIG_PENDING', operationId });
+      return;
     }
 
-    if (effectiveSubscriptionUid) {
-      const subStatus = await this.checkSubscriptionAccess(store, effectiveSubscriptionUid, false);
-      if (subStatus.linked && !subStatus.active) {
-        this.logEvent('RELAY_DATA_BLOCKED_SUBSCRIPTION_EXPIRED', {
-          senderId,
-          recipientId,
-          estado: subStatus.estado
-        });
+    let authCheck;
+    try {
+      authCheck = await verifyPeerCommunicationAuthorization(store, senderId, recipientId);
+    } catch {
+      const unavailStatus: SubscriptionRuntimeStatus = {
+        linked: true,
+        active: false,
+        estado: 'desconocido',
+        venceEl: null,
+        verification: 'unavailable',
+        reason:
+          'No se pudo comprobar tu suscripción ni autorización en Firestore en este momento. Reintenta manualmente.'
+      };
+      this.sendJson(ws, {
+        type: 'SUBSCRIPTION_STATUS',
+        subscriptionStatus: unavailStatus,
+        timestamp: Date.now()
+      });
+      this.sendJson(ws, {
+        type: 'DELIVERY_FAILED',
+        operationId,
+        recipientId,
+        reason: 'SUBSCRIPTION_VERIFICATION_UNAVAILABLE',
+        message: unavailStatus.reason
+      });
+      return;
+    }
+
+    if (!authCheck.authorized || !authCheck.link || authCheck.link.linkId !== linkId) {
+      this.logEvent('RELAY_DATA_REJECTED_UNAUTH', {
+        senderId,
+        recipientId,
+        reason: authCheck.reasonCode
+      });
+
+      if (authCheck.reasonCode === 'DEVICE_REVOKED') {
         this.sendJson(ws, {
-          type: 'SUBSCRIPTION_STATUS',
-          subscriptionStatus: subStatus,
+          type: 'REVOCATION_NOTICE',
+          message: 'Este dispositivo fue desvinculado en VEL CORE.',
           timestamp: Date.now()
         });
-        const peerSocket = this.clients.get(recipientId)?.ws;
-        if (peerSocket && peerSocket.readyState === WebSocket.OPEN) {
-          this.sendJson(peerSocket, {
-            type: 'SUBSCRIPTION_STATUS',
-            subscriptionStatus: subStatus,
-            timestamp: Date.now()
-          });
-        }
-        this.sendJson(ws, {
-          type: 'DELIVERY_FAILED',
-          operationId,
-          recipientId,
-          reason: 'SUBSCRIPTION_EXPIRED',
-          message:
-            subStatus.reason ||
-            'Tu período mensual venció. Tus copias siguen seguras; renueva en Blogger con Mercado Pago para reactivar el envío.'
-        });
+        ws.close(4003, 'Device revoked');
         return;
       }
+
+      this.sendJson(ws, {
+        type: 'DELIVERY_FAILED',
+        operationId,
+        recipientId,
+        reason: authCheck.reasonCode || 'UNAUTHORIZED',
+        message: 'No existe autorización activa entre ambos teléfonos.'
+      });
+      return;
     }
+
+    const pairSubCheck = await verifyPairSubscriptionAccess(
+      store,
+      {
+        coreSubscriptionUid: authCheck.device?.subscriptionUid,
+        terminalSubscriptionUid: authCheck.peerDevice?.subscriptionUid,
+        linkSubscriptionUid: authCheck.link.subscriptionUid,
+        authorizationSubscriptionUid: authCheck.authorization?.subscriptionUid
+      },
+      new Date(now)
+    );
+
+    if (!pairSubCheck.ok) {
+      this.logEvent('RELAY_DATA_BLOCKED_SUBSCRIPTION', {
+        senderId,
+        recipientId,
+        code: pairSubCheck.code,
+        estado: pairSubCheck.subscriptionStatus.estado
+      });
+      this.sendJson(ws, {
+        type: 'SUBSCRIPTION_STATUS',
+        subscriptionStatus: pairSubCheck.subscriptionStatus,
+        timestamp: Date.now()
+      });
+      const peerSocket = this.clients.get(recipientId)?.ws;
+      if (peerSocket && peerSocket.readyState === WebSocket.OPEN) {
+        this.sendJson(peerSocket, {
+          type: 'SUBSCRIPTION_STATUS',
+          subscriptionStatus: pairSubCheck.subscriptionStatus,
+          timestamp: Date.now()
+        });
+      }
+      this.sendJson(ws, {
+        type: 'DELIVERY_FAILED',
+        operationId,
+        recipientId,
+        reason: pairSubCheck.code || 'SUBSCRIPTION_EXPIRED',
+        message:
+          pairSubCheck.reason ||
+          'No se pudo validar una suscripción activa para ambos dispositivos.'
+      });
+      return;
+    }
+
+    sender.subscriptionUid = pairSubCheck.subscriptionUid || null;
 
     const dedupeKey = `${senderId}|${recipientId}|${operationId}`;
     if (this.seenOperationIds.has(dedupeKey)) {
@@ -1434,7 +1543,8 @@ export class VelRelayServer {
         operationId,
         recipientId,
         reason: 'RECIPIENT_OFFLINE',
-        message: 'El otro teléfono no está conectado ahora. Se enviará cuando vuelva a conectarse.'
+        message:
+          'El otro teléfono no está conectado en este momento. La transferencia no se envió; vuelve a intentarlo manualmente cuando ambos estén en línea.'
       });
       return;
     }
@@ -1500,8 +1610,6 @@ export class VelRelayServer {
     }
 
     const revokedId = outcome.revokedTerminalId || targetTerminalId;
-    this.invalidateAuthCacheForDevice(sender.deviceId);
-    if (revokedId) this.invalidateAuthCacheForDevice(revokedId);
 
     let disconnectedLive = false;
     if (revokedId) {

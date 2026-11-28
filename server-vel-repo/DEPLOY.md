@@ -22,7 +22,7 @@ Repositorio independiente del servidor Relay WebSocket (`relay-server.ts`) conec
 |---|---|---|
 | `FIREBASE_PROJECT_ID` | Sí | `proyecto-vel` |
 | `FIREBASE_SERVICE_ACCOUNT` | Sí | JSON completo (o en Base64) de la cuenta de servicio Firebase Admin SDK *(alternativamente `FIREBASE_CLIENT_EMAIL` y `FIREBASE_PRIVATE_KEY`)* |
-| `RELAY_ALLOWED_ORIGINS` | Recomendada | Orígenes HTTPS permitidos separados por coma (ej. `https://legendary-pasca-bf280b.netlify.app,https://proyecto-vel.netlify.app`) |
+| `RELAY_ALLOWED_ORIGINS` | Recomendada | Orígenes HTTPS permitidos separados por coma (por defecto en Render admite `https://vel-core-cloudflare-01.pb927057.workers.dev`) |
 | `PORT` / `RELAY_PORT` | Automática / Opcional | Render inyecta `PORT` automáticamente |
 
 ---
