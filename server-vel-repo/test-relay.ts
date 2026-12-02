@@ -7,15 +7,15 @@ import {
   DeviceLinkRecord,
   DeviceRecord,
   SuscriptorAdminRecord
-} from './shared/types';
+} from '../server-vel-repo/shared/types';
 import {
   DeviceTransactionContext,
   DeviceTransactionStore
-} from './shared/deviceAuthService';
+} from '../server-vel-repo/shared/deviceAuthService';
 import {
   generateDeviceCryptoMaterial,
   generateRandomDeviceId
-} from './crypto/deviceCrypto';
+} from '../src/crypto/deviceCrypto';
 
 function withTimeout<T>(promise: Promise<T>, ms: number, errorMsg: string): Promise<T> {
   let timer: NodeJS.Timeout;
@@ -30,11 +30,19 @@ function createMemoryDeviceStore() {
   const links = new Map<string, DeviceLinkRecord>();
   const authorizations = new Map<string, AuthorizationRecord>();
   const subscribers = new Map<string, SuscriptorAdminRecord>();
+  let getDeviceGate: { match: (id: string) => boolean; wait: () => Promise<void> } | null = null;
+  let getLinkGate: { match: (id: string) => boolean; wait: () => Promise<void> } | null = null;
+  let getSubscriberGate: { match: (uid: string) => boolean; wait: () => Promise<void> } | null = null;
 
   const store: DeviceTransactionStore = {
     async runTransaction<T>(fn: (ctx: DeviceTransactionContext) => Promise<T>): Promise<T> {
       const ctx: DeviceTransactionContext = {
         async getDevice(id) {
+          if (getDeviceGate && getDeviceGate.match(id)) {
+            const gate = getDeviceGate;
+            getDeviceGate = null;
+            await gate.wait();
+          }
           const d = devices.get(id);
           return d ? { ...d } : null;
         },
@@ -46,6 +54,11 @@ function createMemoryDeviceStore() {
           if (cur) devices.set(id, { ...cur, ...patch });
         },
         async getLink(id) {
+          if (getLinkGate && getLinkGate.match(id)) {
+            const gate = getLinkGate;
+            getLinkGate = null;
+            await gate.wait();
+          }
           const l = links.get(id);
           return l ? { ...l } : null;
         },
@@ -71,6 +84,11 @@ function createMemoryDeviceStore() {
       return fn(ctx);
     },
     async getSubscriber(uid) {
+      if (getSubscriberGate && getSubscriberGate.match(uid)) {
+        const gate = getSubscriberGate;
+        getSubscriberGate = null;
+        await gate.wait();
+      }
       const sub = subscribers.get(uid);
       return sub ? { ...sub } : null;
     },
@@ -80,7 +98,22 @@ function createMemoryDeviceStore() {
     }
   };
 
-  return { store, devices, links, authorizations, subscribers };
+  return {
+    store,
+    devices,
+    links,
+    authorizations,
+    subscribers,
+    setGetDeviceGate(match: (id: string) => boolean, wait: () => Promise<void>) {
+      getDeviceGate = { match, wait };
+    },
+    setGetLinkGate(match: (id: string) => boolean, wait: () => Promise<void>) {
+      getLinkGate = { match, wait };
+    },
+    setGetSubscriberGate(match: (uid: string) => boolean, wait: () => Promise<void>) {
+      getSubscriberGate = { match, wait };
+    }
+  };
 }
 
 async function authenticateDirectSocket(
@@ -123,7 +156,7 @@ async function authenticateDirectSocket(
 async function runAllRelayTests() {
   console.log('=== PRUEBAS UNITARIAS DEL SERVIDOR RELAY SIMPLIFICADO (VEL 0.1) ===\n');
 
-  const testDataDir = path.join(process.cwd(), 'test-data');
+  const testDataDir = path.join(process.cwd(), 'server-vel', 'test-data');
   if (fs.existsSync(testDataDir)) {
     fs.rmSync(testDataDir, { recursive: true, force: true });
   }
@@ -614,6 +647,9 @@ async function runAllRelayTests() {
       fs.rmSync(testDataDir, { recursive: true, force: true });
     }
     console.log(' -> PASÓ: Suscripción vencida pausa Relay sin revocar y se reactiva al renovar.');
+
+    await runPairingConcurrencyTests(testDataDir, verifyToken, validHeaders);
+
     console.log('\n=== RESULTADO FINAL: TODAS LAS PRUEBAS DE server-vel/test-relay.ts PASARON ===\n');
   } finally {
     try {
@@ -621,6 +657,472 @@ async function runAllRelayTests() {
       termWs?.close();
       await server.stop();
     } catch {}
+  }
+}
+
+async function runPairingConcurrencyTests(
+  testDataDir: string,
+  verifyToken: (authHeader?: string) => Promise<{ authenticated: true; uid: string; email: string } | { authenticated: false; reason: 'invalid_token'; message: string }>,
+  validHeaders: Record<string, string>
+) {
+  const createControlledGate = () => {
+    let hitResolve!: () => void;
+    let releaseResolve!: () => void;
+    const hitPromise = new Promise<void>((r) => {
+      hitResolve = r;
+    });
+    const releasePromise = new Promise<void>((r) => {
+      releaseResolve = r;
+    });
+    return {
+      hitPromise,
+      wait: async () => {
+        hitResolve();
+        await releasePromise;
+      },
+      release: () => releaseResolve()
+    };
+  };
+
+  const makeDevice = async (role: 'CORE' | 'TERMINAL', authUid: string, subUid: string): Promise<DeviceRecord> => {
+    const mat = await generateDeviceCryptoMaterial(role);
+    const ts = new Date().toISOString();
+    return {
+      deviceId: mat.deviceId,
+      role,
+      authUid,
+      publicKeySpkiBase64: mat.publicKeySpkiBase64,
+      signingPublicKeySpkiBase64: mat.signingPublicKeySpkiBase64,
+      fingerprint: mat.fingerprint,
+      status: 'registered',
+      activeLinkId: null,
+      pairedPeerDeviceId: null,
+      subscriptionUid: subUid,
+      createdAt: ts,
+      lastSeenAt: ts,
+      updatedAt: ts,
+      revokedAt: null,
+      revokedReason: null
+    };
+  };
+
+  const attachRecorder = (ws: WebSocket) => {
+    const msgs: any[] = [];
+    ws.on('message', (raw) => {
+      msgs.push(JSON.parse(raw.toString()));
+    });
+    return msgs;
+  };
+
+  const waitForMsg = (msgs: any[], predicate: (m: any) => boolean, label: string, fromIndex = 0) =>
+    withTimeout(
+      new Promise<any>((resolve) => {
+        const check = () => {
+          const found = msgs.slice(fromIndex).find(predicate);
+          if (found) resolve(found);
+          else setTimeout(check, 15);
+        };
+        check();
+      }),
+      3000,
+      label
+    );
+
+  const subUid = 'sub-concurrency-1';
+  const setupServerAndPair = async () => {
+    const db = createMemoryDeviceStore();
+    db.subscribers.set(subUid, {
+      uid: subUid,
+      email: 'concurrencia@vel.com',
+      estado: 'activo',
+      plan: 'Suscripción mensual VEL',
+      modalidadComercial: 'manual_30d',
+      fechaAlta: new Date(Date.now() - 5 * 86_400_000).toISOString(),
+      venceEl: new Date(Date.now() + 25 * 86_400_000).toISOString()
+    });
+    const core = await makeDevice('CORE', 'uid-conc-core', subUid);
+    const mov1 = await makeDevice('TERMINAL', 'uid-conc-m1', subUid);
+    const mov2 = await makeDevice('TERMINAL', 'uid-conc-m2', subUid);
+    db.devices.set(core.deviceId, core);
+    db.devices.set(mov1.deviceId, mov1);
+    db.devices.set(mov2.deviceId, mov2);
+
+    const srv = new VelRelayServer({
+      port: 0,
+      storageDir: testDataDir,
+      deviceStore: db.store,
+      verifyToken,
+      hasDbCredentials: () => true,
+      allowedOrigins: ['https://vel-core-cloudflare-01.pb927057.workers.dev'],
+      heartbeatIntervalMs: 60_000
+    });
+    const port = await srv.start();
+    const url = `ws://127.0.0.1:${port}`;
+    const coreWs = await authenticateDirectSocket(url, core, 'tok-uid-conc-core', null, validHeaders);
+    const mov1Ws = await authenticateDirectSocket(url, mov1, 'tok-uid-conc-m1', null, validHeaders);
+    const mov2Ws = await authenticateDirectSocket(url, mov2, 'tok-uid-conc-m2', null, validHeaders);
+    const coreMsgs = attachRecorder(coreWs);
+    const mov1Msgs = attachRecorder(mov1Ws);
+    const mov2Msgs = attachRecorder(mov2Ws);
+    return {
+      db,
+      srv,
+      url,
+      core,
+      mov1,
+      mov2,
+      coreWs,
+      mov1Ws,
+      mov2Ws,
+      coreMsgs,
+      mov1Msgs,
+      mov2Msgs,
+      closeAll: async () => {
+        try { coreWs.close(); } catch {}
+        try { mov1Ws.close(); } catch {}
+        try { mov2Ws.close(); } catch {}
+        await srv.stop();
+        if (fs.existsSync(testDataDir)) fs.rmSync(testDataDir, { recursive: true, force: true });
+      }
+    };
+  };
+
+  console.log('\n[PRUEBA 7] Cancelación de oferta mientras handlePairingClaim() está pausado en await...');
+  {
+    const env = await setupServerAndPair();
+    try {
+      env.coreWs.send(JSON.stringify({ type: 'PAIRING_OFFER', code: '611001' }));
+      const reg1 = await waitForMsg(env.coreMsgs, (m) => m.type === 'PAIRING_OFFER_REGISTERED', 'Offer 1 registrada');
+      const offer1LinkId = reg1.linkId;
+
+      const gate = createControlledGate();
+      env.db.setGetDeviceGate((id) => id === env.mov1.deviceId, gate.wait);
+
+      env.mov1Ws.send(JSON.stringify({ type: 'PAIRING_CLAIM', code: '611001' }));
+      await gate.hitPromise;
+
+      env.coreWs.send(JSON.stringify({ type: 'PAIRING_CANCEL', code: '611001', reason: 'USER_CANCELLED' }));
+      await waitForMsg(env.coreMsgs, (m) => m.type === 'PAIRING_CANCELLED' && m.linkId === offer1LinkId, 'PAIRING_CANCELLED en CORE');
+
+      gate.release();
+      const errMov1 = await waitForMsg(env.mov1Msgs, (m) => m.type === 'PAIRING_ERROR', 'PAIRING_ERROR en MÓVIL 1');
+
+      const offersMap = (env.srv as any).pairingOffers as Map<string, any>;
+      if (
+        offersMap.size !== 0 ||
+        env.db.links.size !== 0 ||
+        env.db.authorizations.size !== 0 ||
+        env.db.devices.get(env.core.deviceId)?.activeLinkId !== null ||
+        env.db.devices.get(env.mov1.deviceId)?.activeLinkId !== null ||
+        env.coreMsgs.some((m) => m.type === 'PAIRING_CONFIRMED') ||
+        env.mov1Msgs.some((m) => m.type === 'PAIRING_CONFIRMED') ||
+        errMov1.code !== '611001' ||
+        errMov1.linkId !== offer1LinkId ||
+        errMov1.error !== 'OFFER_NOT_FOUND'
+      ) {
+        throw new Error(`Fallo Prueba 7: links=${env.db.links.size}, offers=${offersMap.size}, err=${JSON.stringify(errMov1)}`);
+      }
+      console.log(' -> PASÓ: Oferta cancelada en await #1 aborta antes de Firestore y atribuye error a offer1.');
+    } finally {
+      await env.closeAll();
+    }
+  }
+
+  console.log('\n[PRUEBA 8] Sustitución de oferta reutilizando el mismo código durante await...');
+  {
+    const env = await setupServerAndPair();
+    try {
+      env.coreWs.send(JSON.stringify({ type: 'PAIRING_OFFER', code: '611002' }));
+      const reg1 = await waitForMsg(env.coreMsgs, (m) => m.type === 'PAIRING_OFFER_REGISTERED', 'Offer 1 registrada');
+      const offer1LinkId = reg1.linkId;
+
+      const gate = createControlledGate();
+      env.db.setGetDeviceGate((id) => id === env.mov1.deviceId, gate.wait);
+
+      env.mov1Ws.send(JSON.stringify({ type: 'PAIRING_CLAIM', code: '611002' }));
+      await gate.hitPromise;
+
+      const idxBeforeOffer2 = env.coreMsgs.length;
+      env.coreWs.send(JSON.stringify({ type: 'PAIRING_OFFER', code: '611002' }));
+      const reg2 = await waitForMsg(env.coreMsgs, (m) => m.type === 'PAIRING_OFFER_REGISTERED', 'Offer 2 registrada', idxBeforeOffer2);
+      const offer2LinkId = reg2.linkId;
+      if (offer2LinkId === offer1LinkId) throw new Error('Offer 2 debe tener linkId distinto');
+
+      gate.release();
+      const errMov1 = await waitForMsg(env.mov1Msgs, (m) => m.type === 'PAIRING_ERROR', 'PAIRING_ERROR para claim obsoleto');
+
+      const offersMap = (env.srv as any).pairingOffers as Map<string, any>;
+      const survivingOffer = offersMap.get('611002');
+      if (
+        !survivingOffer ||
+        survivingOffer.linkId !== offer2LinkId ||
+        env.db.links.size !== 0 ||
+        env.coreMsgs.some((m) => m.type === 'PAIRING_CONFIRMED') ||
+        env.mov1Msgs.some((m) => m.type === 'PAIRING_CONFIRMED') ||
+        errMov1.code !== '611002' ||
+        errMov1.linkId !== offer1LinkId
+      ) {
+        throw new Error(`Fallo Prueba 8: surviving=${survivingOffer?.linkId}, expected=${offer2LinkId}, links=${env.db.links.size}`);
+      }
+
+      // Verificar que Offer 2 sigue operativa y vincula limpiamente a MÓVIL 2
+      env.mov2Ws.send(JSON.stringify({ type: 'PAIRING_CLAIM', code: '611002' }));
+      const confMov2 = await waitForMsg(env.mov2Msgs, (m) => m.type === 'PAIRING_CONFIRMED', 'MÓVIL 2 confirma Offer 2');
+      const linksCountAfterOffer2: number = env.db.links.size;
+      if (confMov2.link?.linkId !== offer2LinkId || linksCountAfterOffer2 !== 1 || !env.db.links.has(offer2LinkId)) {
+        throw new Error('Offer 2 debió poder completarse tras descartar el claim antiguo');
+      }
+      console.log(' -> PASÓ: Sustitución con mismo código rechaza offer1 sin borrar ni corromper offer2.');
+    } finally {
+      await env.closeAll();
+    }
+  }
+
+  console.log('\n[PRUEBA 9] Expiración y desconexión del CORE durante comprobación de suscripción (await #2)...');
+  {
+    const env = await setupServerAndPair();
+    try {
+      // 9a: Expiración durante await #2 (verifyPairSubscriptionAccess -> getSubscriber)
+      env.coreWs.send(JSON.stringify({ type: 'PAIRING_OFFER', code: '611003' }));
+      const regExp = await waitForMsg(env.coreMsgs, (m) => m.type === 'PAIRING_OFFER_REGISTERED', 'Offer exp registrada');
+      const offersMap = (env.srv as any).pairingOffers as Map<string, any>;
+      const offerExp = offersMap.get('611003');
+
+      const subGate1 = createControlledGate();
+      env.db.setGetSubscriberGate((uid) => uid === subUid, subGate1.wait);
+
+      env.mov1Ws.send(JSON.stringify({ type: 'PAIRING_CLAIM', code: '611003' }));
+      await subGate1.hitPromise;
+      offerExp.expiresAt = Date.now() - 50;
+      subGate1.release();
+
+      const errExp = await waitForMsg(env.mov1Msgs, (m) => m.type === 'PAIRING_ERROR' && m.code === '611003', 'OFFER_EXPIRED en await #2');
+      if (
+        errExp.error !== 'OFFER_EXPIRED' ||
+        errExp.linkId !== regExp.linkId ||
+        offersMap.has('611003') ||
+        env.db.links.size !== 0 ||
+        env.mov1Msgs.some((m) => m.type === 'PAIRING_CONFIRMED')
+      ) {
+        throw new Error(`Fallo Prueba 9a: ${JSON.stringify(errExp)}, links=${env.db.links.size}`);
+      }
+
+      // 9b: Desconexión de CORE durante await #2 (getSubscriber)
+      env.coreWs.send(JSON.stringify({ type: 'PAIRING_OFFER', code: '611004' }));
+      const regDisc = await waitForMsg(env.coreMsgs, (m) => m.type === 'PAIRING_OFFER_REGISTERED' && m.code === '611004', 'Offer disc registrada');
+
+      const subGate2 = createControlledGate();
+      env.db.setGetSubscriberGate((uid) => uid === subUid, subGate2.wait);
+
+      env.mov1Ws.send(JSON.stringify({ type: 'PAIRING_CLAIM', code: '611004' }));
+      await subGate2.hitPromise;
+
+      env.coreWs.close();
+      await new Promise((r) => setTimeout(r, 40));
+      subGate2.release();
+
+      const errDisc = await waitForMsg(env.mov1Msgs, (m) => m.type === 'PAIRING_ERROR' && m.code === '611004', 'Error por desconexión CORE en await #2');
+      if (
+        errDisc.linkId !== regDisc.linkId ||
+        offersMap.has('611004') ||
+        env.db.links.size !== 0 ||
+        env.db.devices.get(env.mov1.deviceId)?.activeLinkId !== null ||
+        env.mov1Msgs.some((m) => m.type === 'PAIRING_CONFIRMED')
+      ) {
+        throw new Error(`Fallo Prueba 9b: ${JSON.stringify(errDisc)}, links=${env.db.links.size}`);
+      }
+      console.log(' -> PASÓ: Expiración y desconexión de CORE durante suscripción abortan sin persistir.');
+    } finally {
+      await env.closeAll();
+    }
+  }
+
+  console.log('\n[PRUEBA 10] Dos terminales reclamando concurrentemente la misma oferta + protección Firestore...');
+  {
+    const env = await setupServerAndPair();
+    try {
+      env.coreWs.send(JSON.stringify({ type: 'PAIRING_OFFER', code: '611005' }));
+      const reg = await waitForMsg(env.coreMsgs, (m) => m.type === 'PAIRING_OFFER_REGISTERED', 'Offer conc registrada');
+      const offerLinkId = reg.linkId;
+      const offersMap = (env.srv as any).pairingOffers as Map<string, any>;
+      const capturedOffer = { ...offersMap.get('611005') };
+
+      const gate = createControlledGate();
+      env.db.setGetDeviceGate((id) => id === env.mov1.deviceId, gate.wait);
+
+      env.mov1Ws.send(JSON.stringify({ type: 'PAIRING_CLAIM', code: '611005' }));
+      await gate.hitPromise;
+
+      // MÓVIL 2 intenta reclamar la misma oferta mientras MÓVIL 1 está en CLAIMING
+      env.mov2Ws.send(JSON.stringify({ type: 'PAIRING_CLAIM', code: '611005' }));
+      const errMov2 = await waitForMsg(env.mov2Msgs, (m) => m.type === 'PAIRING_ERROR', 'MÓVIL 2 rechazado con OFFER_ALREADY_CLAIMED');
+      if (errMov2.error !== 'OFFER_ALREADY_CLAIMED' || errMov2.code !== '611005' || errMov2.linkId !== offerLinkId) {
+        throw new Error(`MÓVIL 2 debió recibir OFFER_ALREADY_CLAIMED para offer original: ${JSON.stringify(errMov2)}`);
+      }
+
+      gate.release();
+      const confCore = await waitForMsg(env.coreMsgs, (m) => m.type === 'PAIRING_CONFIRMED', 'CORE confirma con MÓVIL 1');
+      const confMov1 = await waitForMsg(env.mov1Msgs, (m) => m.type === 'PAIRING_CONFIRMED', 'MÓVIL 1 confirma');
+
+      if (
+        confCore.link?.linkId !== offerLinkId ||
+        confMov1.link?.linkId !== offerLinkId ||
+        offersMap.size !== 0 ||
+        env.db.links.size !== 1 ||
+        env.db.links.get(offerLinkId)?.terminalDeviceId !== env.mov1.deviceId ||
+        env.db.devices.get(env.mov2.deviceId)?.activeLinkId !== null ||
+        env.mov2Msgs.some((m) => m.type === 'PAIRING_CONFIRMED')
+      ) {
+        throw new Error('Fallo Prueba 10a: solo MÓVIL 1 debió vincularse con offerLinkId');
+      }
+
+      // 10b: Defensa atómica en Firestore si otro proceso/instancia intentara confirmar MÓVIL 2 sobre el mismo linkId
+      const crossProcSameLink = await (env.srv as any).confirmPairingOfferAtomic(
+        env.db.store,
+        capturedOffer,
+        { deviceId: env.mov2.deviceId, publicKeySpkiBase64: env.mov2.publicKeySpkiBase64 },
+        () => true
+      );
+      if (
+        crossProcSameLink.ok ||
+        crossProcSameLink.code !== 'OFFER_ALREADY_CLAIMED' ||
+        env.db.links.get(offerLinkId)?.terminalDeviceId !== env.mov1.deviceId
+      ) {
+        throw new Error(`Fallo Prueba 10b: Firestore debió rechazar sobrescritura del mismo linkId: ${JSON.stringify(crossProcSameLink)}`);
+      }
+
+      // 10c: Defensa atómica en Firestore contra una oferta obsoleta (LNK-OLD) si CORE ya tiene un vínculo posterior
+      const staleOldOffer = {
+        ...capturedOffer,
+        linkId: 'LNK-STALE-OBSOLETE-999',
+        expectedCoreActiveLinkId: null
+      };
+      const staleAttempt = await (env.srv as any).confirmPairingOfferAtomic(
+        env.db.store,
+        staleOldOffer,
+        { deviceId: env.mov2.deviceId, publicKeySpkiBase64: env.mov2.publicKeySpkiBase64 },
+        () => true
+      );
+      if (
+        staleAttempt.ok ||
+        staleAttempt.code !== 'STALE_PAIRING_OFFER' ||
+        env.db.devices.get(env.core.deviceId)?.activeLinkId !== offerLinkId ||
+        env.db.links.get(offerLinkId)?.status !== 'active'
+      ) {
+        throw new Error(`Fallo Prueba 10c: Firestore debió rechazar oferta obsoleta: ${JSON.stringify(staleAttempt)}`);
+      }
+      console.log(' -> PASÓ: Concurrencia en RAM y validaciones atómicas en Firestore protegen frente a doble terminal y ofertas obsoletas.');
+    } finally {
+      await env.closeAll();
+    }
+  }
+
+  console.log('\n[PRUEBA 11] Confirmaciones SAS concurrentes y sustitución durante confirmDevicePairingAtomic...');
+  {
+    const env = await setupServerAndPair();
+    try {
+      // 11a: Bloqueo de confirmación SAS concurrente, PAIRING_CANCEL y PAIRING_OFFER durante CONFIRMING
+      env.coreWs.send(JSON.stringify({ type: 'PAIRING_OFFER', code: '611006' }));
+      const regSas1 = await waitForMsg(env.coreMsgs, (m) => m.type === 'PAIRING_OFFER_REGISTERED', 'Offer SAS 1 registrada');
+      const sasLinkId = regSas1.linkId;
+
+      env.mov1Ws.send(JSON.stringify({ type: 'PAIRING_CLAIM', code: '611006', requireSas: true }));
+      await waitForMsg(env.mov1Msgs, (m) => m.type === 'PAIRING_OFFER_FOUND', 'PAIRING_OFFER_FOUND SAS');
+      await waitForMsg(env.coreMsgs, (m) => m.type === 'PAIRING_CLAIM_RECEIVED', 'PAIRING_CLAIM_RECEIVED SAS');
+
+      env.coreWs.send(JSON.stringify({ type: 'PAIRING_CONFIRM', code: '611006' }));
+      await waitForMsg(env.coreMsgs, (m) => m.type === 'PAIRING_AWAITING_PEER', 'CORE espera confirmación SAS de MÓVIL');
+
+      const txGate = createControlledGate();
+      env.db.setGetLinkGate((id) => id === sasLinkId, txGate.wait);
+
+      env.mov1Ws.send(JSON.stringify({ type: 'PAIRING_CONFIRM', code: '611006' }));
+      await txGate.hitPromise;
+
+      const offersMap = (env.srv as any).pairingOffers as Map<string, any>;
+      if (offersMap.get('611006')?.status !== 'CONFIRMING') {
+        throw new Error(`La oferta debió pasar a CONFIRMING, estado actual: ${offersMap.get('611006')?.status}`);
+      }
+
+      // Segundo PAIRING_CONFIRM concurrente rechazado con PAIRING_CONFIRMATION_IN_PROGRESS
+      const errConfirmIdx = env.mov1Msgs.length;
+      env.mov1Ws.send(JSON.stringify({ type: 'PAIRING_CONFIRM', code: '611006' }));
+      const dupErr = await waitForMsg(env.mov1Msgs, (m) => m.type === 'PAIRING_ERROR', 'Confirmación concurrente rechazada', errConfirmIdx);
+      if (dupErr.error !== 'PAIRING_CONFIRMATION_IN_PROGRESS' || dupErr.code !== '611006' || dupErr.linkId !== sasLinkId) {
+        throw new Error(`Error inesperado ante confirmación concurrente: ${JSON.stringify(dupErr)}`);
+      }
+
+      // PAIRING_CANCEL y PAIRING_OFFER no sustituyen ni eliminan durante CONFIRMING
+      env.coreWs.send(JSON.stringify({ type: 'PAIRING_CANCEL', code: '611006' }));
+      const errCoreIdx = env.coreMsgs.length;
+      env.coreWs.send(JSON.stringify({ type: 'PAIRING_OFFER', code: '611006' }));
+      const offerErr = await waitForMsg(env.coreMsgs, (m) => m.type === 'PAIRING_ERROR', 'PAIRING_OFFER bloqueado durante CONFIRMING', errCoreIdx);
+      if (offerErr.error !== 'PAIRING_CONFIRMATION_IN_PROGRESS' || offersMap.get('611006')?.linkId !== sasLinkId) {
+        throw new Error(`PAIRING_OFFER debió bloquearse durante CONFIRMING: ${JSON.stringify(offerErr)}`);
+      }
+
+      txGate.release();
+      const coreConf = await waitForMsg(env.coreMsgs, (m) => m.type === 'PAIRING_CONFIRMED', 'CORE recibe PAIRING_CONFIRMED SAS');
+      const movConf = await waitForMsg(env.mov1Msgs, (m) => m.type === 'PAIRING_CONFIRMED', 'MÓVIL recibe PAIRING_CONFIRMED SAS');
+      if (
+        coreConf.link?.linkId !== sasLinkId ||
+        movConf.link?.linkId !== sasLinkId ||
+        env.coreMsgs.filter((m) => m.type === 'PAIRING_CONFIRMED').length !== 1 ||
+        env.coreMsgs.some((m) => m.type === 'PAIRING_CANCELLED') ||
+        offersMap.size !== 0 ||
+        !env.db.links.has(sasLinkId)
+      ) {
+        throw new Error('Fallo Prueba 11a en flujo SAS protegido');
+      }
+
+      // 11b: Si durante confirmDevicePairingAtomic la entrada en pairingOffers fuera reemplazada en mapa por una nueva oferta con el mismo código,
+      //      la confirmación antigua aborta en transacción y NO borra la nueva oferta del mapa.
+      env.db.devices.set(env.core.deviceId, { ...env.db.devices.get(env.core.deviceId)!, status: 'registered', activeLinkId: null, pairedPeerDeviceId: null });
+      env.db.devices.set(env.mov2.deviceId, { ...env.db.devices.get(env.mov2.deviceId)!, status: 'registered', activeLinkId: null, pairedPeerDeviceId: null });
+      const coreWs2 = await authenticateDirectSocket(env.url, env.db.devices.get(env.core.deviceId)!, 'tok-uid-conc-core', null, validHeaders);
+      const mov2Ws2 = await authenticateDirectSocket(env.url, env.db.devices.get(env.mov2.deviceId)!, 'tok-uid-conc-m2', null, validHeaders);
+      const core2Msgs = attachRecorder(coreWs2);
+      const mov2_2Msgs = attachRecorder(mov2Ws2);
+
+      coreWs2.send(JSON.stringify({ type: 'PAIRING_OFFER', code: '611007' }));
+      const regSas2 = await waitForMsg(core2Msgs, (m) => m.type === 'PAIRING_OFFER_REGISTERED', 'Offer SAS 2 registrada');
+      const sas2LinkId = regSas2.linkId;
+
+      mov2Ws2.send(JSON.stringify({ type: 'PAIRING_CLAIM', code: '611007', requireSas: true }));
+      await waitForMsg(mov2_2Msgs, (m) => m.type === 'PAIRING_OFFER_FOUND', 'PAIRING_OFFER_FOUND SAS 2');
+      coreWs2.send(JSON.stringify({ type: 'PAIRING_CONFIRM', code: '611007' }));
+      await waitForMsg(core2Msgs, (m) => m.type === 'PAIRING_AWAITING_PEER', 'CORE espera confirmación SAS 2');
+
+      const txGate2 = createControlledGate();
+      env.db.setGetLinkGate((id) => id === sas2LinkId, txGate2.wait);
+
+      mov2Ws2.send(JSON.stringify({ type: 'PAIRING_CONFIRM', code: '611007' }));
+      await txGate2.hitPromise;
+
+      const replacementOffer = {
+        ...offersMap.get('611007'),
+        linkId: 'LNK-REPLACEMENT-611007',
+        status: 'OFFERING'
+      };
+      offersMap.set('611007', replacementOffer);
+      txGate2.release();
+
+      const staleErr = await waitForMsg(mov2_2Msgs, (m) => m.type === 'PAIRING_ERROR' && m.linkId === sas2LinkId, 'Error OFFER_NO_LONGER_VALID en SAS 2');
+      if (
+        staleErr.error !== 'OFFER_NO_LONGER_VALID' ||
+        offersMap.get('611007') !== replacementOffer ||
+        env.db.links.has(sas2LinkId) ||
+        core2Msgs.some((m) => m.type === 'PAIRING_CONFIRMED' && m.link?.linkId === sas2LinkId) ||
+        mov2_2Msgs.some((m) => m.type === 'PAIRING_CONFIRMED' && m.link?.linkId === sas2LinkId)
+      ) {
+        throw new Error(`Fallo Prueba 11b: map=${offersMap.get('611007')?.linkId}, err=${JSON.stringify(staleErr)}`);
+      }
+      coreWs2.close();
+      mov2Ws2.close();
+      console.log(' -> PASÓ: SAS concurrente bloqueado y oferta nueva preservada si el mapa cambia durante confirmDevicePairingAtomic.');
+    } finally {
+      await env.closeAll();
+    }
   }
 }
 
