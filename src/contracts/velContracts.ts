@@ -1,9 +1,7 @@
 /**
- * Contratos técnicos oficiales de VEL 0.1
- * Base compartida para:
- * - Intervención 1: Identidad automática, persistencia local y Firebase/Firestore
- * - Intervención 2: Cliente Relay WebSocket, emparejamiento cifrado E2EE y confirmaciones
- * - Intervención 3: Envío y recepción de solicitudes operativas
+ * Contratos tÃ©cnicos oficiales de VEL 0.1
+ * Base compartida para identidad, emparejamiento simple en 1 paso,
+ * transmisiÃ³n directa por Relay en memoria y custodia local en ambos telÃ©fonos.
  */
 
 export type DeviceRole = 'CORE' | 'TERMINAL';
@@ -35,25 +33,59 @@ export type RelayConnectionState =
   | 'REVOKED'
   | 'ERROR';
 
-export type OperationDeliveryStatus =
-  | 'SENDING'
-  | 'ROUTED_AWAITING_ACK'
-  | 'CONFIRMED'
-  | 'FAILED'
-  | 'UNKNOWN';
+export type VelItemKind = 'note' | 'photo' | 'video' | 'file';
 
-export interface OperationTrackingRecord {
-  operationId: string;
-  direction: 'OUTGOING' | 'INCOMING';
-  recipientId?: string;
-  senderId?: string;
-  previewLabel: string;
-  status: OperationDeliveryStatus;
-  statusDetail: string;
+export type VelItemSyncStatus =
+  | 'local_only'
+  | 'pending'
+  | 'sending'
+  | 'synced'
+  | 'error';
+
+export interface VelVaultItemRecord {
+  id: string;
+  ownerRole: DeviceRole;
+  kind: VelItemKind;
+  title: string;
+  textContent?: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256Hex?: string;
+  blob?: Blob;
+  syncStatus: VelItemSyncStatus;
+  progressPercent?: number;
+  sourceDeviceId?: string;
   createdAt: number;
   updatedAt: number;
-  confirmedAt?: number;
-  errorReason?: string;
+  syncedAt?: number;
+  errorMessage?: string;
+}
+
+export interface VelVaultItemSummary {
+  id: string;
+  ownerRole: DeviceRole;
+  kind: VelItemKind;
+  title: string;
+  textContent?: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256Hex?: string;
+  hasBlob: boolean;
+  syncStatus: VelItemSyncStatus;
+  progressPercent?: number;
+  sourceDeviceId?: string;
+  createdAt: number;
+  updatedAt: number;
+  syncedAt?: number;
+  errorMessage?: string;
+}
+
+export interface VelIncomingChunkRecord {
+  chunkKey: string; // `${itemId}:${chunkIndex}`
+  itemId: string;
+  chunkIndex: number;
+  data: ArrayBuffer;
+  updatedAt: number;
 }
 
 export interface RelayServerConfigResponse {
@@ -64,7 +96,7 @@ export interface RelayServerConfigResponse {
 }
 
 /**
- * Conjunto público de claves y huella de un dispositivo (apto para backend y Firestore).
+ * Conjunto pÃºblico de claves y huella de un dispositivo (apto para backend y Firestore).
  * Nunca contiene claves privadas ni datos personales.
  */
 export interface PublicDeviceKeyBundle {
@@ -76,8 +108,7 @@ export interface PublicDeviceKeyBundle {
 }
 
 /**
- * Identidad técnica persistida localmente en IndexedDB de cada instalación PWA.
- * Las claves privadas permanecen como objetos CryptoKey no exportables (extractable: false).
+ * Identidad tÃ©cnica persistida localmente en IndexedDB de cada instalaciÃ³n PWA.
  */
 export interface LocalDeviceIdentityRecord {
   id: 'current';
@@ -92,13 +123,15 @@ export interface LocalDeviceIdentityRecord {
   registrationStatus: DeviceRegistrationStatus;
   activeLinkId: string | null;
   pairedPeerDeviceId: string | null;
+  pairedPeerPublicKeySpkiBase64?: string | null;
+  subscriptionUid?: string | null;
   lastServerError: string | null;
   createdAt: string;
   updatedAt: string;
 }
 
 /**
- * Vista segura (sin CryptoKey) de la identidad técnica para UI y diagnósticos.
+ * Vista segura (sin CryptoKey) de la identidad tÃ©cnica para UI y diagnÃ³sticos.
  */
 export interface DeviceIdentitySummary {
   deviceId: string;
@@ -110,14 +143,25 @@ export interface DeviceIdentitySummary {
   registrationStatus: DeviceRegistrationStatus;
   activeLinkId: string | null;
   pairedPeerDeviceId: string | null;
+  pairedPeerPublicKeySpkiBase64?: string | null;
+  subscriptionUid?: string | null;
   lastServerError: string | null;
   createdAt: string;
   updatedAt: string;
 }
 
+export interface SubscriptionRuntimeStatus {
+  linked: boolean;
+  active: boolean;
+  estado?: string;
+  venceEl?: string | null;
+  reason?: string;
+  verification?: 'verified' | 'unavailable';
+}
+
 /**
  * Documento almacenado en Firestore: dispositivos/{deviceId}
- * No contiene claves privadas ni información personal (sin email, nombre, fotos ni mensajes).
+ * No contiene claves privadas ni informaciÃ³n personal.
  */
 export interface DeviceRecord {
   deviceId: string;
@@ -129,6 +173,7 @@ export interface DeviceRecord {
   status: Exclude<DeviceRegistrationStatus, 'pending_local'>;
   activeLinkId: string | null;
   pairedPeerDeviceId: string | null;
+  subscriptionUid?: string | null;
   createdAt: string;
   lastSeenAt: string;
   updatedAt: string;
@@ -138,7 +183,7 @@ export interface DeviceRecord {
 
 /**
  * Documento almacenado en Firestore: vinculaciones/{linkId}
- * Representa la relación técnica entre un VEL CORE y un VEL MÓVIL.
+ * Representa la relaciÃ³n autorizada entre un VEL CORE y un VEL MÃ“VIL.
  */
 export interface DeviceLinkRecord {
   linkId: string;
@@ -150,6 +195,7 @@ export interface DeviceLinkRecord {
   terminalFingerprint: string;
   corePublicKeySpkiBase64?: string;
   terminalPublicKeySpkiBase64?: string;
+  subscriptionUid?: string | null;
   status: LinkStatus;
   sasVerified: boolean;
   createdAt: string;
@@ -161,7 +207,6 @@ export interface DeviceLinkRecord {
 
 /**
  * Documento almacenado en Firestore: autorizaciones/{authorizationId}
- * Controla los permisos activos y revocaciones entre dispositivos vinculados.
  */
 export interface AuthorizationRecord {
   authorizationId: string;
@@ -170,6 +215,7 @@ export interface AuthorizationRecord {
   terminalDeviceId: string;
   coreAuthUid: string;
   terminalAuthUid: string;
+  subscriptionUid?: string | null;
   status: AuthorizationStatus;
   permissions: DevicePermission[];
   grantedAt: string;
@@ -186,90 +232,99 @@ export type RevocationStatus =
   | 'UNKNOWN';
 
 /**
- * Contrato de sesión de emparejamiento efímero para el Relay WebSocket.
+ * SesiÃ³n de emparejamiento simple de 1 paso con cÃ³digo numÃ©rico de 6 dÃ­gitos.
  */
 export interface PairingSessionContract {
   code: string;
   linkId?: string;
   initiatorDeviceId: string;
   initiatorRole: DeviceRole;
-  initiatorFingerprint: string;
-  initiatorPublicKeyBase64: string;
-  initiatorSigningPublicKeyBase64?: string;
   peerDeviceId?: string;
   peerRole?: DeviceRole;
-  peerFingerprint?: string;
-  peerPublicKeyBase64?: string;
-  sasCode?: string;
-  localConfirmedSas?: boolean;
-  peerConfirmedSas?: boolean;
-  stage:
-    | 'OFFERING'
-    | 'CLAIMING'
-    | 'SAS_PENDING'
-    | 'SAS_AWAITING_PEER'
-    | 'CONFIRMED'
-    | 'CANCELLED'
-    | 'EXPIRED';
+  stage: 'OFFERING' | 'CLAIMING' | 'CONFIRMED' | 'CANCELLED' | 'EXPIRED';
   expiresAt: number;
 }
 
 /**
- * Carga de autenticación enviada al servidor Relay WebSocket tras recibir AUTH_CHALLENGE.
+ * Mensajes de datos directos telÃ©fono-a-telÃ©fono a travÃ©s del Relay TLS (WSS) sin almacenamiento en la nube.
  */
+export type RelayDataPayload =
+  | {
+      kind: 'note';
+      itemId: string;
+      title: string;
+      textContent: string;
+      createdAt: number;
+    }
+  | {
+      kind: 'file_start';
+      itemId: string;
+      fileKind: Exclude<VelItemKind, 'note'>;
+      title: string;
+      mimeType: string;
+      sizeBytes: number;
+      totalChunks: number;
+      sha256Hex: string;
+      createdAt: number;
+    }
+  | {
+      kind: 'file_chunk';
+      itemId: string;
+      chunkIndex: number;
+      totalChunks: number;
+      dataBase64: string;
+    }
+  | {
+      kind: 'file_end';
+      itemId: string;
+      totalChunks: number;
+      sizeBytes: number;
+      sha256Hex: string;
+    }
+  | {
+      kind: 'item_ack';
+      itemId: string;
+      ok: boolean;
+      confirmedAt: number;
+      error?: string;
+    };
+
+export interface EncryptedRelayPayload {
+  kind: 'e2ee';
+  v: 1;
+  itemId: string;
+  ivBase64: string;
+  ciphertextBase64: string;
+}
+
+export interface RelayDataEnvelope {
+  type: 'RELAY_DATA';
+  senderId: string;
+  recipientId: string;
+  linkId: string;
+  operationId: string;
+  payload: EncryptedRelayPayload | RelayDataPayload;
+  timestamp: number;
+}
+
 export interface RelayAuthPayload {
   type: 'AUTH';
   deviceId: string;
   role: DeviceRole;
-  fingerprint: string;
   pairedCoreId?: string | null;
   firebaseIdToken: string;
-  challenge: string;
-  signatureBase64: string;
+  challenge?: string;
+  signatureBase64?: string;
   timestamp: number;
 }
 
-/**
- * Sobre cifrado E2EE intercambiado mediante el Relay ciego.
- */
-export interface RelayEncryptedEnvelope {
-  type: 'ENCRYPTED_MESSAGE';
-  senderId: string;
-  recipientId: string;
-  sessionId: string;
-  operationId: string;
-  iv: string;
-  ciphertext: string;
-  timestamp: number;
-}
-
-/**
- * Confirmación de recepción/descifrado emitida por el dispositivo destinatario.
- */
-export interface RelayConfirmationEnvelope {
-  type: 'CONFIRMATION';
-  senderId: string;
-  recipientId: string;
-  operationId: string;
-  status: 'CONFIRMED' | 'REJECTED';
-  timestamp: number;
-}
-
-/**
- * Contrato mínimo del cliente Relay WebSocket (Intervención 2 y base para Intervención 3).
- */
 export interface RelayClientContract {
   getState(): RelayConnectionState;
   connect(wssUrl: string, firebaseIdTokenProvider: () => Promise<string | null>): void;
   disconnect(): void;
-  sendEncryptedEnvelope(envelope: RelayEncryptedEnvelope): boolean;
-  sendConfirmation(confirmation: RelayConfirmationEnvelope): boolean;
   onStateChange(listener: (state: RelayConnectionState) => void): () => void;
 }
 
-/**
- * Contratos de verificación de token e identidad técnica para endpoints Netlify y Relay.
- */
 export interface DeviceTokenVerificationRequest {
   firebaseIdToken: string;
   deviceId: string;
