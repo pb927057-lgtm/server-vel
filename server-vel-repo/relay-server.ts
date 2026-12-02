@@ -9,26 +9,28 @@ import {
   hasFirebaseAdminCredentials,
   TokenVerificationResult,
   verifyUserTokenStrict
-} from './shared/firebaseAdmin';
+} from '../server-vel-repo/shared/firebaseAdmin';
 import {
   confirmDevicePairingAtomic,
+  ConfirmPairingOutcome,
   createFirestoreAdminDeviceStore,
+  DeviceTransactionContext,
   DeviceTransactionStore,
   isValidDeviceIdForRole,
   revokeDeviceAuthorizationAtomic,
   verifyPeerCommunicationAuthorization
-} from './shared/deviceAuthService';
+} from '../server-vel-repo/shared/deviceAuthService';
 import {
   resolveLiveSubscriptionStatus,
   verifyPairSubscriptionAccess
-} from './shared/subscriptionAccess';
+} from '../server-vel-repo/shared/subscriptionAccess';
 import type {
   AuthorizationRecord as FirestoreAuthorizationRecord,
   DeviceLinkRecord,
   DeviceRecord,
   DeviceRole
-} from './shared/types';
-import type { SubscriptionRuntimeStatus } from './contracts/velContracts';
+} from '../server-vel-repo/shared/types';
+import type { SubscriptionRuntimeStatus } from '../src/contracts/velContracts';
 
 export interface AuthorizationRecord {
   terminalId: string;
@@ -74,8 +76,9 @@ interface EphemeralPairingOffer {
   initiatorRole: DeviceRole;
   initiatorFingerprint: string;
   initiatorPublicKeyBase64: string;
+  expectedCoreActiveLinkId: string | null;
   expiresAt: number;
-  status: 'OFFERING' | 'SAS_PENDING';
+  status: 'OFFERING' | 'CLAIMING' | 'SAS_PENDING' | 'CONFIRMING';
   ws: WebSocket;
   claimerDeviceId?: string;
   claimerAuthUid?: string;
@@ -185,7 +188,7 @@ export class VelRelayServer {
   constructor(portOrOptions: number | VelRelayServerOptions = 8080, storageDir?: string) {
     if (typeof portOrOptions === 'object' && portOrOptions !== null) {
       this.port = portOrOptions.port ?? parseInt(process.env.RELAY_PORT || '8080', 10);
-      this.dataDir = portOrOptions.storageDir || path.join(process.cwd(), 'data');
+      this.dataDir = portOrOptions.storageDir || path.join(process.cwd(), 'server-vel', 'data');
       this.customDeviceStore = portOrOptions.deviceStore;
       this.customVerifyToken = portOrOptions.verifyToken;
       this.customHasDbCredentials = portOrOptions.hasDbCredentials;
@@ -205,7 +208,7 @@ export class VelRelayServer {
       };
     } else {
       this.port = portOrOptions;
-      this.dataDir = storageDir || path.join(process.cwd(), 'data');
+      this.dataDir = storageDir || path.join(process.cwd(), 'server-vel', 'data');
       this.options = {
         maxConnections: DEFAULT_MAX_CONNECTIONS,
         maxPayloadBytes: DEFAULT_MAX_PAYLOAD_BYTES,
@@ -364,7 +367,7 @@ export class VelRelayServer {
 
   private pruneExpiredState(now = Date.now()) {
     for (const [code, offer] of this.pairingOffers.entries()) {
-      if (now > offer.expiresAt) {
+      if (offer.status !== 'CONFIRMING' && now > offer.expiresAt) {
         this.pairingOffers.delete(code);
       }
     }
@@ -594,6 +597,7 @@ export class VelRelayServer {
           this.sendJson(otherWs, {
             type: 'PAIRING_CANCELLED',
             code,
+            linkId: offer.linkId,
             reason: 'PEER_DISCONNECTED',
             timestamp: Date.now()
           });
@@ -972,14 +976,27 @@ export class VelRelayServer {
   }
 
   private async handlePairingOffer(ws: WebSocket, msg: Record<string, any>) {
+    const rawCode = String(msg.code || '').trim().toUpperCase();
+    const validRequestCode = rawCode.length >= 4 && rawCode.length <= 32 ? rawCode : null;
+
     const sender = this.getAuthenticatedClient(ws);
     if (!sender) {
-      this.sendJson(ws, { type: 'PAIRING_ERROR', error: 'UNAUTHENTICATED', message: 'Esperando conexión con el servidor...' });
+      this.sendJson(ws, {
+        type: 'PAIRING_ERROR',
+        ...(validRequestCode ? { code: validRequestCode } : {}),
+        error: 'UNAUTHENTICATED',
+        message: 'Esperando conexión con el servidor...'
+      });
       return;
     }
 
     if (sender.role !== 'CORE') {
-      this.sendJson(ws, { type: 'PAIRING_ERROR', error: 'UNAUTHORIZED_ACTION', message: 'Solo VEL CORE puede generar código.' });
+      this.sendJson(ws, {
+        type: 'PAIRING_ERROR',
+        ...(validRequestCode ? { code: validRequestCode } : {}),
+        error: 'UNAUTHORIZED_ACTION',
+        message: 'Solo VEL CORE puede generar código.'
+      });
       return;
     }
 
@@ -987,6 +1004,7 @@ export class VelRelayServer {
     if (!store) {
       this.sendJson(ws, {
         type: 'PAIRING_ERROR',
+        ...(validRequestCode ? { code: validRequestCode } : {}),
         error: 'SERVER_CONFIG_PENDING',
         message: 'Firestore no configurado en Relay.'
       });
@@ -997,6 +1015,7 @@ export class VelRelayServer {
     if (!coreAuth.authorized || !coreAuth.device) {
       this.sendJson(ws, {
         type: 'PAIRING_ERROR',
+        ...(validRequestCode ? { code: validRequestCode } : {}),
         error: 'DEVICE_NOT_ELIGIBLE',
         message: 'El dispositivo VEL CORE no está habilitado para emparejar.'
       });
@@ -1017,6 +1036,7 @@ export class VelRelayServer {
           : 'SUBSCRIPTION_EXPIRED';
       this.sendJson(ws, {
         type: 'PAIRING_ERROR',
+        ...(validRequestCode ? { code: validRequestCode } : {}),
         error: errorCode,
         message:
           subStatus.reason ||
@@ -1026,10 +1046,42 @@ export class VelRelayServer {
       return;
     }
 
-    const code = String(msg.code || '').trim().toUpperCase();
+    const code = rawCode;
     if (!code || code.length < 4 || code.length > 32) {
       this.sendJson(ws, { type: 'PAIRING_ERROR', error: 'INVALID_CODE', message: 'Código de conexión inválido.' });
       return;
+    }
+
+    const currentSender = this.getAuthenticatedClient(ws);
+    if (ws.readyState !== WebSocket.OPEN || !currentSender || currentSender.deviceId !== sender.deviceId) {
+      return;
+    }
+
+    for (const [, existingOffer] of this.pairingOffers.entries()) {
+      if (existingOffer.initiatorDeviceId === sender.deviceId && existingOffer.status === 'CONFIRMING') {
+        this.sendJson(ws, {
+          type: 'PAIRING_ERROR',
+          code,
+          error: 'PAIRING_CONFIRMATION_IN_PROGRESS',
+          message: 'Hay una confirmación de emparejamiento en curso. Espera un instante.'
+        });
+        return;
+      }
+    }
+
+    const collidingOffer = this.pairingOffers.get(code);
+    if (collidingOffer && collidingOffer.initiatorDeviceId !== sender.deviceId) {
+      if (collidingOffer.status !== 'CONFIRMING' && Date.now() > collidingOffer.expiresAt) {
+        this.pairingOffers.delete(code);
+      } else {
+        this.sendJson(ws, {
+          type: 'PAIRING_ERROR',
+          code,
+          error: 'CODE_ALREADY_IN_USE',
+          message: 'El código temporal ya está en uso. Genera uno nuevo.'
+        });
+        return;
+      }
     }
 
     for (const [existingCode, existingOffer] of this.pairingOffers.entries()) {
@@ -1055,6 +1107,7 @@ export class VelRelayServer {
       initiatorRole: sender.role,
       initiatorFingerprint: sender.fingerprint,
       initiatorPublicKeyBase64: sender.publicKeySpkiBase64,
+      expectedCoreActiveLinkId: coreAuth.device.activeLinkId ?? null,
       expiresAt,
       status: 'OFFERING',
       ws
@@ -1071,24 +1124,252 @@ export class VelRelayServer {
     });
   }
 
+  private validateClaimOfferAfterAwait(
+    cleanCode: string,
+    offer: EphemeralPairingOffer,
+    claimerWs: WebSocket,
+    claimer: ClientConnection
+  ): { error: string; message: string } | null {
+    const currentOffer = this.pairingOffers.get(cleanCode);
+    if (currentOffer !== offer || offer.status !== 'CLAIMING') {
+      const expired = Date.now() > offer.expiresAt;
+      return {
+        error: expired ? 'OFFER_EXPIRED' : 'OFFER_NOT_FOUND',
+        message: expired
+          ? 'Este código expiró (dura 5 minutos). Genera uno nuevo en VEL CORE.'
+          : 'El código fue cancelado o reemplazado. Genera uno nuevo en tu VEL CORE.'
+      };
+    }
+
+    if (Date.now() > offer.expiresAt) {
+      if (this.pairingOffers.get(cleanCode) === offer) {
+        this.pairingOffers.delete(cleanCode);
+      }
+      return {
+        error: 'OFFER_EXPIRED',
+        message: 'Este código expiró (dura 5 minutos). Genera uno nuevo en VEL CORE.'
+      };
+    }
+
+    const activeCore = this.getAuthenticatedClient(offer.ws);
+    if (
+      offer.ws.readyState !== WebSocket.OPEN ||
+      !activeCore ||
+      activeCore.deviceId !== offer.initiatorDeviceId
+    ) {
+      if (this.pairingOffers.get(cleanCode) === offer) {
+        this.pairingOffers.delete(cleanCode);
+      }
+      return {
+        error: 'CORE_UNAVAILABLE',
+        message: 'Tu VEL CORE no está abierto en línea en este momento.'
+      };
+    }
+
+    const activeClaimer = this.getAuthenticatedClient(claimerWs);
+    if (
+      claimerWs.readyState !== WebSocket.OPEN ||
+      !activeClaimer ||
+      activeClaimer.deviceId !== claimer.deviceId
+    ) {
+      if (this.pairingOffers.get(cleanCode) === offer && offer.status === 'CLAIMING') {
+        offer.status = 'OFFERING';
+      }
+      return {
+        error: 'UNAUTHENTICATED',
+        message: 'La conexión del móvil cambió antes de completar el emparejamiento.'
+      };
+    }
+
+    return null;
+  }
+
+  private async confirmPairingOfferAtomic(
+    store: DeviceTransactionStore,
+    offer: EphemeralPairingOffer,
+    terminalDevice: {
+      deviceId: string;
+      publicKeySpkiBase64: string;
+    },
+    isStillValidInMemory: () => boolean
+  ): Promise<ConfirmPairingOutcome> {
+    return store.runTransaction(async (ctx) => {
+      if (!isStillValidInMemory()) {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'OFFER_NO_LONGER_VALID',
+          reason: 'La oferta de emparejamiento ya no está vigente.'
+        };
+      }
+
+      const existingOfferLink = await ctx.getLink(offer.linkId);
+      if (existingOfferLink) {
+        if (
+          existingOfferLink.status === 'active' &&
+          existingOfferLink.coreDeviceId === offer.initiatorDeviceId &&
+          existingOfferLink.terminalDeviceId === terminalDevice.deviceId
+        ) {
+          // Idempotente solo para el mismo par y el mismo linkId.
+        } else {
+          return {
+            ok: false,
+            statusCode: 409,
+            code: 'OFFER_ALREADY_CLAIMED',
+            reason: 'Esta oferta de emparejamiento ya fue utilizada o reemplazada.'
+          };
+        }
+      }
+
+      const coreInTx = await ctx.getDevice(offer.initiatorDeviceId);
+      if (
+        coreInTx &&
+        coreInTx.activeLinkId &&
+        coreInTx.activeLinkId !== offer.linkId &&
+        coreInTx.activeLinkId !== offer.expectedCoreActiveLinkId
+      ) {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'STALE_PAIRING_OFFER',
+          reason: 'Ya existe una vinculación más reciente en VEL CORE; esta oferta quedó obsoleta.'
+        };
+      }
+
+      const terminalInTx = await ctx.getDevice(terminalDevice.deviceId);
+      if (
+        terminalInTx &&
+        terminalInTx.activeLinkId &&
+        terminalInTx.activeLinkId !== offer.linkId
+      ) {
+        const existingTerminalLink = await ctx.getLink(terminalInTx.activeLinkId);
+        if (existingTerminalLink && existingTerminalLink.status === 'active') {
+          return {
+            ok: false,
+            statusCode: 409,
+            code: 'TERMINAL_ALREADY_PAIRED',
+            reason: 'Este VEL MÓVIL ya tiene un vínculo activo.'
+          };
+        }
+      }
+
+      if (!isStillValidInMemory()) {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'OFFER_NO_LONGER_VALID',
+          reason: 'La oferta de emparejamiento ya no está vigente.'
+        };
+      }
+
+      class OfferNoLongerValidAbort extends Error {}
+      const ensureOfferValidBeforeWrite = () => {
+        if (!isStillValidInMemory()) {
+          throw new OfferNoLongerValidAbort();
+        }
+      };
+
+      const guardedCtx: DeviceTransactionContext = {
+        ...ctx,
+        createDevice: (rec) => {
+          ensureOfferValidBeforeWrite();
+          return ctx.createDevice(rec);
+        },
+        updateDevice: (id, patch) => {
+          ensureOfferValidBeforeWrite();
+          return ctx.updateDevice(id, patch);
+        },
+        createLink: ctx.createLink
+          ? (rec) => {
+              ensureOfferValidBeforeWrite();
+              return ctx.createLink!(rec);
+            }
+          : undefined,
+        updateLink: ctx.updateLink
+          ? (id, patch) => {
+              ensureOfferValidBeforeWrite();
+              return ctx.updateLink!(id, patch);
+            }
+          : undefined,
+        createAuthorization: ctx.createAuthorization
+          ? (rec) => {
+              ensureOfferValidBeforeWrite();
+              return ctx.createAuthorization!(rec);
+            }
+          : undefined,
+        updateAuthorization: ctx.updateAuthorization
+          ? (id, patch) => {
+              ensureOfferValidBeforeWrite();
+              return ctx.updateAuthorization!(id, patch);
+            }
+          : undefined
+      };
+
+      const txScopedStore: DeviceTransactionStore = {
+        runTransaction: async <T>(fn: (innerCtx: DeviceTransactionContext) => Promise<T>): Promise<T> =>
+          fn(guardedCtx),
+        getSubscriber: store.getSubscriber
+          ? (uid: string) => store.getSubscriber!(uid)
+          : undefined,
+        updateSubscriberStatus: store.updateSubscriberStatus
+          ? (uid: string, patch) => store.updateSubscriberStatus!(uid, patch)
+          : undefined
+      };
+
+      try {
+        return await confirmDevicePairingAtomic(txScopedStore, offer.initiatorAuthUid, {
+          linkId: offer.linkId,
+          coreDeviceId: offer.initiatorDeviceId,
+          terminalDeviceId: terminalDevice.deviceId,
+          corePublicKeySpkiBase64: offer.initiatorPublicKeyBase64,
+          terminalPublicKeySpkiBase64: terminalDevice.publicKeySpkiBase64,
+          sasVerified: true
+        });
+      } catch (err) {
+        if (err instanceof OfferNoLongerValidAbort) {
+          return {
+            ok: false,
+            statusCode: 409,
+            code: 'OFFER_NO_LONGER_VALID',
+            reason: 'La oferta de emparejamiento ya no está vigente.'
+          };
+        }
+        throw err;
+      }
+    });
+  }
+
   private async handlePairingClaim(ws: WebSocket, msg: Record<string, any>) {
+    const cleanCode = String(msg.code || '').trim().toUpperCase();
+    const validRequestCode = cleanCode.length >= 4 && cleanCode.length <= 32 ? cleanCode : null;
+
     const sender = this.getAuthenticatedClient(ws);
     if (!sender) {
-      this.sendJson(ws, { type: 'PAIRING_ERROR', error: 'UNAUTHENTICATED', message: 'Conéctate primero antes de ingresar el código.' });
+      this.sendJson(ws, {
+        type: 'PAIRING_ERROR',
+        ...(validRequestCode ? { code: validRequestCode } : {}),
+        error: 'UNAUTHENTICATED',
+        message: 'Conéctate primero antes de ingresar el código.'
+      });
       return;
     }
 
     if (sender.role !== 'TERMINAL') {
-      this.sendJson(ws, { type: 'PAIRING_ERROR', error: 'UNAUTHORIZED_ACTION', message: 'Solo VEL MÓVIL puede ingresar el código de CORE.' });
+      this.sendJson(ws, {
+        type: 'PAIRING_ERROR',
+        ...(validRequestCode ? { code: validRequestCode } : {}),
+        error: 'UNAUTHORIZED_ACTION',
+        message: 'Solo VEL MÓVIL puede ingresar el código de CORE.'
+      });
       return;
     }
 
-    const cleanCode = String(msg.code || '').trim().toUpperCase();
     const offer = this.pairingOffers.get(cleanCode);
 
     if (!offer) {
       this.sendJson(ws, {
         type: 'PAIRING_ERROR',
+        ...(validRequestCode ? { code: validRequestCode } : {}),
         error: 'OFFER_NOT_FOUND',
         message: 'El código no existe o ya expiró. Genera uno nuevo en tu VEL CORE.'
       });
@@ -1096,9 +1377,13 @@ export class VelRelayServer {
     }
 
     if (Date.now() > offer.expiresAt) {
-      this.pairingOffers.delete(cleanCode);
+      if (this.pairingOffers.get(cleanCode) === offer && offer.status !== 'CONFIRMING') {
+        this.pairingOffers.delete(cleanCode);
+      }
       this.sendJson(ws, {
         type: 'PAIRING_ERROR',
+        code: offer.code,
+        linkId: offer.linkId,
         error: 'OFFER_EXPIRED',
         message: 'Este código expiró (dura 5 minutos). Genera uno nuevo en VEL CORE.'
       });
@@ -1108,6 +1393,8 @@ export class VelRelayServer {
     if (offer.status !== 'OFFERING') {
       this.sendJson(ws, {
         type: 'PAIRING_ERROR',
+        code: offer.code,
+        linkId: offer.linkId,
         error: 'OFFER_ALREADY_CLAIMED',
         message: 'Este código ya está siendo utilizado.'
       });
@@ -1115,9 +1402,13 @@ export class VelRelayServer {
     }
 
     if (offer.initiatorDeviceId === sender.deviceId || offer.ws.readyState !== WebSocket.OPEN) {
-      this.pairingOffers.delete(cleanCode);
+      if (this.pairingOffers.get(cleanCode) === offer) {
+        this.pairingOffers.delete(cleanCode);
+      }
       this.sendJson(ws, {
         type: 'PAIRING_ERROR',
+        code: offer.code,
+        linkId: offer.linkId,
         error: 'CORE_UNAVAILABLE',
         message: 'Tu VEL CORE no está abierto en línea en este momento.'
       });
@@ -1126,157 +1417,273 @@ export class VelRelayServer {
 
     const store = this.getDeviceStore();
     if (!store) {
-      this.sendJson(ws, { type: 'PAIRING_ERROR', error: 'SERVER_CONFIG_PENDING', message: 'Firestore no configurado en Relay.' });
-      return;
-    }
-
-    const [claimerCheck, coreCheck] = await Promise.all([
-      verifyPeerCommunicationAuthorization(store, sender.deviceId),
-      verifyPeerCommunicationAuthorization(store, offer.initiatorDeviceId)
-    ]);
-    if (!claimerCheck.authorized || !claimerCheck.device || !coreCheck.authorized || !coreCheck.device) {
       this.sendJson(ws, {
         type: 'PAIRING_ERROR',
-        error: 'DEVICE_NOT_ELIGIBLE',
-        message: 'Alguno de los teléfonos fue desvinculado o no está habilitado.'
-      });
-      return;
-    }
-
-    const pairSubCheck = await verifyPairSubscriptionAccess(
-      store,
-      {
-        coreSubscriptionUid: coreCheck.device.subscriptionUid,
-        terminalSubscriptionUid: claimerCheck.device.subscriptionUid
-      },
-      new Date()
-    );
-    if (!pairSubCheck.ok || !pairSubCheck.subscriptionUid) {
-      this.sendJson(ws, {
-        type: 'PAIRING_ERROR',
-        error: pairSubCheck.code || 'SUBSCRIPTION_REQUIRED',
-        message:
-          pairSubCheck.reason ||
-          'Tanto VEL CORE como VEL MÓVIL requieren una suscripción activa de la misma cuenta para emparejarse.',
-        subscriptionStatus: pairSubCheck.subscriptionStatus
-      });
-      return;
-    }
-
-    // Modo simplificado en 1 solo paso (por defecto): confirmar vínculo inmediatamente al validar código.
-    const singleStep = msg.requireSas !== true;
-    if (singleStep) {
-      const confirmOutcome = await confirmDevicePairingAtomic(store, offer.initiatorAuthUid, {
+        code: offer.code,
         linkId: offer.linkId,
-        coreDeviceId: offer.initiatorDeviceId,
-        terminalDeviceId: sender.deviceId,
-        corePublicKeySpkiBase64: offer.initiatorPublicKeyBase64,
-        terminalPublicKeySpkiBase64: sender.publicKeySpkiBase64,
-        sasVerified: true
+        error: 'SERVER_CONFIG_PENDING',
+        message: 'Firestore no configurado en Relay.'
       });
+      return;
+    }
 
-      if (!confirmOutcome.ok || !confirmOutcome.link || !confirmOutcome.authorization) {
+    offer.status = 'CLAIMING';
+
+    try {
+      const [claimerCheck, coreCheck] = await Promise.all([
+        verifyPeerCommunicationAuthorization(store, sender.deviceId),
+        verifyPeerCommunicationAuthorization(store, offer.initiatorDeviceId)
+      ]);
+
+      const postAuthError = this.validateClaimOfferAfterAwait(cleanCode, offer, ws, sender);
+      if (postAuthError) {
+        if (ws.readyState === WebSocket.OPEN) {
+          this.sendJson(ws, {
+            type: 'PAIRING_ERROR',
+            code: offer.code,
+            linkId: offer.linkId,
+            error: postAuthError.error,
+            message: postAuthError.message
+          });
+        }
+        return;
+      }
+
+      if (!claimerCheck.authorized || !claimerCheck.device || !coreCheck.authorized || !coreCheck.device) {
+        if (this.pairingOffers.get(cleanCode) === offer && offer.status === 'CLAIMING') {
+          if (!coreCheck.authorized || !coreCheck.device) {
+            this.pairingOffers.delete(cleanCode);
+          } else {
+            offer.status = 'OFFERING';
+          }
+        }
         this.sendJson(ws, {
           type: 'PAIRING_ERROR',
-          error: confirmOutcome.code || 'PAIRING_PERSIST_FAILED',
-          message: confirmOutcome.reason || 'No se pudo completar la conexión entre los teléfonos.',
-          ...(confirmOutcome.subscriptionStatus
-            ? { subscriptionStatus: confirmOutcome.subscriptionStatus }
-            : {})
+          code: offer.code,
+          linkId: offer.linkId,
+          error: 'DEVICE_NOT_ELIGIBLE',
+          message: 'Alguno de los teléfonos fue desvinculado o no está habilitado.'
         });
         return;
       }
 
-      this.pairingOffers.delete(cleanCode);
+      const pairSubCheck = await verifyPairSubscriptionAccess(
+        store,
+        {
+          coreSubscriptionUid: coreCheck.device.subscriptionUid,
+          terminalSubscriptionUid: claimerCheck.device.subscriptionUid
+        },
+        new Date()
+      );
 
-      const finalSubUid = confirmOutcome.link.subscriptionUid || pairSubCheck.subscriptionUid;
-      const coreClient = this.clients.get(offer.initiatorDeviceId);
-      if (coreClient) {
-        coreClient.activeLinkId = confirmOutcome.link.linkId;
-        coreClient.pairedPeerDeviceId = sender.deviceId;
-        coreClient.subscriptionUid = finalSubUid;
+      const postSubError = this.validateClaimOfferAfterAwait(cleanCode, offer, ws, sender);
+      if (postSubError) {
+        if (ws.readyState === WebSocket.OPEN) {
+          this.sendJson(ws, {
+            type: 'PAIRING_ERROR',
+            code: offer.code,
+            linkId: offer.linkId,
+            error: postSubError.error,
+            message: postSubError.message
+          });
+        }
+        return;
       }
 
-      const termClient = this.clients.get(sender.deviceId);
-      if (termClient) {
-        termClient.activeLinkId = confirmOutcome.link.linkId;
-        termClient.pairedPeerDeviceId = offer.initiatorDeviceId;
-        termClient.subscriptionUid = finalSubUid;
+      if (!pairSubCheck.ok || !pairSubCheck.subscriptionUid) {
+        if (this.pairingOffers.get(cleanCode) === offer && offer.status === 'CLAIMING') {
+          offer.status = 'OFFERING';
+        }
+        this.sendJson(ws, {
+          type: 'PAIRING_ERROR',
+          code: offer.code,
+          linkId: offer.linkId,
+          error: pairSubCheck.code || 'SUBSCRIPTION_REQUIRED',
+          message:
+            pairSubCheck.reason ||
+            'Tanto VEL CORE como VEL MÓVIL requieren una suscripción activa de la misma cuenta para emparejarse.',
+          subscriptionStatus: pairSubCheck.subscriptionStatus
+        });
+        return;
       }
 
-      const confirmedPayload = {
-        type: 'PAIRING_CONFIRMED',
-        code: cleanCode,
-        link: confirmOutcome.link,
-        authorization: confirmOutcome.authorization,
-        subscriptionStatus: confirmOutcome.subscriptionStatus || pairSubCheck.subscriptionStatus,
-        peerOnline: true,
+      // Modo simplificado en 1 solo paso (por defecto): confirmar vínculo inmediatamente al validar código.
+      const singleStep = msg.requireSas !== true;
+      if (singleStep) {
+        offer.status = 'CONFIRMING';
+        const confirmOutcome = await this.confirmPairingOfferAtomic(
+          store,
+          offer,
+          {
+            deviceId: sender.deviceId,
+            publicKeySpkiBase64: sender.publicKeySpkiBase64
+          },
+          () =>
+            this.pairingOffers.get(cleanCode) === offer &&
+            offer.status === 'CONFIRMING' &&
+            Date.now() <= offer.expiresAt &&
+            offer.ws.readyState === WebSocket.OPEN &&
+            ws.readyState === WebSocket.OPEN
+        );
+
+        if (!confirmOutcome.ok || !confirmOutcome.link || !confirmOutcome.authorization) {
+          if (this.pairingOffers.get(cleanCode) === offer) {
+            if (
+              Date.now() > offer.expiresAt ||
+              offer.ws.readyState !== WebSocket.OPEN ||
+              confirmOutcome.code === 'OFFER_NO_LONGER_VALID' ||
+              confirmOutcome.code === 'OFFER_ALREADY_CLAIMED' ||
+              confirmOutcome.code === 'STALE_PAIRING_OFFER' ||
+              confirmOutcome.code === 'CORE_REVOKED'
+            ) {
+              this.pairingOffers.delete(cleanCode);
+            } else if (offer.status === 'CONFIRMING') {
+              offer.status = 'OFFERING';
+            }
+          }
+          if (ws.readyState === WebSocket.OPEN) {
+            this.sendJson(ws, {
+              type: 'PAIRING_ERROR',
+              code: offer.code,
+              linkId: offer.linkId,
+              error: confirmOutcome.code || 'PAIRING_PERSIST_FAILED',
+              message: confirmOutcome.reason || 'No se pudo completar la conexión entre los teléfonos.',
+              ...(confirmOutcome.subscriptionStatus
+                ? { subscriptionStatus: confirmOutcome.subscriptionStatus }
+                : {})
+            });
+          }
+          return;
+        }
+
+        const stillCurrentOffer =
+          this.pairingOffers.get(cleanCode) === offer &&
+          offer.status === 'CONFIRMING' &&
+          offer.ws.readyState === WebSocket.OPEN &&
+          ws.readyState === WebSocket.OPEN;
+
+        if (this.pairingOffers.get(cleanCode) === offer) {
+          this.pairingOffers.delete(cleanCode);
+        }
+
+        if (!stillCurrentOffer) {
+          return;
+        }
+
+        const finalSubUid = confirmOutcome.link.subscriptionUid || pairSubCheck.subscriptionUid;
+        const coreClient = this.clients.get(offer.initiatorDeviceId);
+        if (coreClient && coreClient.ws === offer.ws) {
+          coreClient.activeLinkId = confirmOutcome.link.linkId;
+          coreClient.pairedPeerDeviceId = sender.deviceId;
+          coreClient.subscriptionUid = finalSubUid;
+        }
+
+        const termClient = this.clients.get(sender.deviceId);
+        if (termClient && termClient.ws === ws) {
+          termClient.activeLinkId = confirmOutcome.link.linkId;
+          termClient.pairedPeerDeviceId = offer.initiatorDeviceId;
+          termClient.subscriptionUid = finalSubUid;
+        }
+
+        const confirmedPayload = {
+          type: 'PAIRING_CONFIRMED',
+          code: offer.code,
+          link: confirmOutcome.link,
+          authorization: confirmOutcome.authorization,
+          subscriptionStatus: confirmOutcome.subscriptionStatus || pairSubCheck.subscriptionStatus,
+          peerOnline: true,
+          timestamp: Date.now()
+        };
+
+        this.logEvent('PAIRING_CONFIRMED_DIRECT', {
+          linkId: confirmOutcome.link.linkId,
+          coreDeviceId: offer.initiatorDeviceId,
+          terminalDeviceId: sender.deviceId
+        });
+
+        if (offer.ws.readyState === WebSocket.OPEN) {
+          this.sendJson(offer.ws, confirmedPayload);
+        }
+        if (ws.readyState === WebSocket.OPEN) {
+          this.sendJson(ws, confirmedPayload);
+        }
+        return;
+      }
+
+      // Flujo heredado opcional si un cliente antiguo solicita SAS
+      offer.status = 'SAS_PENDING';
+      offer.claimerDeviceId = sender.deviceId;
+      offer.claimerAuthUid = sender.authUid;
+      offer.claimerFingerprint = sender.fingerprint;
+      offer.claimerPublicKeyBase64 = sender.publicKeySpkiBase64;
+      offer.claimerWs = ws;
+
+      this.sendJson(ws, {
+        type: 'PAIRING_OFFER_FOUND',
+        code: offer.code,
+        linkId: offer.linkId,
+        peerDeviceId: offer.initiatorDeviceId,
+        peerRole: offer.initiatorRole,
+        peerFingerprint: offer.initiatorFingerprint,
+        peerPublicKeyBase64: offer.initiatorPublicKeyBase64,
+        expiresAt: offer.expiresAt,
         timestamp: Date.now()
-      };
-
-      this.logEvent('PAIRING_CONFIRMED_DIRECT', {
-        linkId: confirmOutcome.link.linkId,
-        coreDeviceId: offer.initiatorDeviceId,
-        terminalDeviceId: sender.deviceId
       });
 
-      if (offer.ws.readyState === WebSocket.OPEN) {
-        this.sendJson(offer.ws, confirmedPayload);
+      this.sendJson(offer.ws, {
+        type: 'PAIRING_CLAIM_RECEIVED',
+        code: offer.code,
+        linkId: offer.linkId,
+        peerDeviceId: sender.deviceId,
+        peerRole: sender.role,
+        peerFingerprint: sender.fingerprint,
+        peerPublicKeyBase64: sender.publicKeySpkiBase64,
+        expiresAt: offer.expiresAt,
+        timestamp: Date.now()
+      });
+    } catch (err) {
+      if (this.pairingOffers.get(cleanCode) === offer && (offer.status === 'CLAIMING' || offer.status === 'CONFIRMING')) {
+        offer.status = 'OFFERING';
       }
-      if (ws.readyState === WebSocket.OPEN) {
-        this.sendJson(ws, confirmedPayload);
-      }
-      return;
+      throw err;
     }
-
-    // Flujo heredado opcional si un cliente antiguo solicita SAS
-    offer.status = 'SAS_PENDING';
-    offer.claimerDeviceId = sender.deviceId;
-    offer.claimerAuthUid = sender.authUid;
-    offer.claimerFingerprint = sender.fingerprint;
-    offer.claimerPublicKeyBase64 = sender.publicKeySpkiBase64;
-    offer.claimerWs = ws;
-
-    this.sendJson(ws, {
-      type: 'PAIRING_OFFER_FOUND',
-      code: cleanCode,
-      linkId: offer.linkId,
-      peerDeviceId: offer.initiatorDeviceId,
-      peerRole: offer.initiatorRole,
-      peerFingerprint: offer.initiatorFingerprint,
-      peerPublicKeyBase64: offer.initiatorPublicKeyBase64,
-      expiresAt: offer.expiresAt,
-      timestamp: Date.now()
-    });
-
-    this.sendJson(offer.ws, {
-      type: 'PAIRING_CLAIM_RECEIVED',
-      code: cleanCode,
-      linkId: offer.linkId,
-      peerDeviceId: sender.deviceId,
-      peerRole: sender.role,
-      peerFingerprint: sender.fingerprint,
-      peerPublicKeyBase64: sender.publicKeySpkiBase64,
-      expiresAt: offer.expiresAt,
-      timestamp: Date.now()
-    });
   }
 
   private async handlePairingConfirm(ws: WebSocket, msg: Record<string, any>) {
+    const cleanCode = String(msg.code || '').trim().toUpperCase();
+    const validRequestCode = cleanCode.length >= 4 && cleanCode.length <= 32 ? cleanCode : null;
+
     const sender = this.getAuthenticatedClient(ws);
     if (!sender) {
-      this.sendJson(ws, { type: 'PAIRING_ERROR', error: 'UNAUTHENTICATED', message: 'Sesión no autenticada.' });
+      this.sendJson(ws, {
+        type: 'PAIRING_ERROR',
+        ...(validRequestCode ? { code: validRequestCode } : {}),
+        error: 'UNAUTHENTICATED',
+        message: 'Sesión no autenticada.'
+      });
       return;
     }
 
-    const cleanCode = String(msg.code || '').trim().toUpperCase();
     const offer = this.pairingOffers.get(cleanCode);
     const isCoreSender = offer && sender.role === 'CORE' && offer.initiatorDeviceId === sender.deviceId;
     const isTerminalSender = offer && sender.role === 'TERMINAL' && offer.claimerDeviceId === sender.deviceId;
+    const isOfferParticipant = Boolean(offer && (isCoreSender || isTerminalSender));
 
-    if (!offer || (!isCoreSender && !isTerminalSender) || offer.status !== 'SAS_PENDING' || !offer.claimerDeviceId) {
+    if (offer && isOfferParticipant && offer.status === 'CONFIRMING') {
       this.sendJson(ws, {
         type: 'PAIRING_ERROR',
+        code: offer.code,
+        linkId: offer.linkId,
+        error: 'PAIRING_CONFIRMATION_IN_PROGRESS',
+        message: 'La confirmación de emparejamiento ya está en curso.'
+      });
+      return;
+    }
+
+    if (!offer || !isOfferParticipant || offer.status !== 'SAS_PENDING' || !offer.claimerDeviceId) {
+      this.sendJson(ws, {
+        type: 'PAIRING_ERROR',
+        ...(isOfferParticipant ? { code: offer!.code, linkId: offer!.linkId } : validRequestCode ? { code: validRequestCode } : {}),
         error: 'PAIRING_SESSION_NOT_FOUND',
         message: 'No existe una sesión de emparejamiento pendiente.'
       });
@@ -1284,8 +1691,16 @@ export class VelRelayServer {
     }
 
     if (Date.now() > offer.expiresAt) {
-      this.pairingOffers.delete(cleanCode);
-      this.sendJson(ws, { type: 'PAIRING_ERROR', error: 'OFFER_EXPIRED', message: 'El código expiró.' });
+      if (this.pairingOffers.get(cleanCode) === offer) {
+        this.pairingOffers.delete(cleanCode);
+      }
+      this.sendJson(ws, {
+        type: 'PAIRING_ERROR',
+        code: offer.code,
+        linkId: offer.linkId,
+        error: 'OFFER_EXPIRED',
+        message: 'El código expiró.'
+      });
       return;
     }
 
@@ -1295,7 +1710,7 @@ export class VelRelayServer {
     if (!offer.coreConfirmedSas || !offer.terminalConfirmedSas) {
       const awaitingMsg = {
         type: 'PAIRING_AWAITING_PEER',
-        code: cleanCode,
+        code: offer.code,
         linkId: offer.linkId,
         confirmedBy: sender.role,
         coreConfirmed: Boolean(offer.coreConfirmedSas),
@@ -1307,63 +1722,138 @@ export class VelRelayServer {
       return;
     }
 
+    const activeCore = this.getAuthenticatedClient(offer.ws);
+    const activeClaimer = offer.claimerWs ? this.getAuthenticatedClient(offer.claimerWs) : null;
+    if (
+      offer.ws.readyState !== WebSocket.OPEN ||
+      !activeCore ||
+      activeCore.deviceId !== offer.initiatorDeviceId ||
+      !offer.claimerWs ||
+      offer.claimerWs.readyState !== WebSocket.OPEN ||
+      !activeClaimer ||
+      activeClaimer.deviceId !== offer.claimerDeviceId
+    ) {
+      if (this.pairingOffers.get(cleanCode) === offer) {
+        this.pairingOffers.delete(cleanCode);
+      }
+      this.sendJson(ws, {
+        type: 'PAIRING_ERROR',
+        code: offer.code,
+        linkId: offer.linkId,
+        error: 'CORE_UNAVAILABLE',
+        message: 'Uno de los dispositivos se desconectó antes de confirmar.'
+      });
+      return;
+    }
+
     const store = this.getDeviceStore();
     if (!store) {
-      this.sendJson(ws, { type: 'PAIRING_ERROR', error: 'SERVER_CONFIG_PENDING', message: 'Firestore no configurado en Relay.' });
-      return;
-    }
-
-    const confirmOutcome = await confirmDevicePairingAtomic(store, offer.initiatorAuthUid, {
-      linkId: offer.linkId,
-      coreDeviceId: offer.initiatorDeviceId,
-      terminalDeviceId: offer.claimerDeviceId,
-      corePublicKeySpkiBase64: offer.initiatorPublicKeyBase64,
-      terminalPublicKeySpkiBase64: offer.claimerPublicKeyBase64,
-      sasVerified: true
-    });
-
-    if (!confirmOutcome.ok || !confirmOutcome.link || !confirmOutcome.authorization) {
-      const errPayload = {
+      this.sendJson(ws, {
         type: 'PAIRING_ERROR',
-        error: confirmOutcome.code || 'PAIRING_PERSIST_FAILED',
-        message: confirmOutcome.reason || 'No se pudo persistir la vinculación.',
-        ...(confirmOutcome.subscriptionStatus
-          ? { subscriptionStatus: confirmOutcome.subscriptionStatus }
-          : {})
-      };
-      if (offer.ws.readyState === WebSocket.OPEN) this.sendJson(offer.ws, errPayload);
-      if (offer.claimerWs && offer.claimerWs.readyState === WebSocket.OPEN) this.sendJson(offer.claimerWs, errPayload);
+        code: offer.code,
+        linkId: offer.linkId,
+        error: 'SERVER_CONFIG_PENDING',
+        message: 'Firestore no configurado en Relay.'
+      });
       return;
     }
 
-    this.pairingOffers.delete(cleanCode);
+    offer.status = 'CONFIRMING';
 
-    const coreClient = this.clients.get(offer.initiatorDeviceId);
-    if (coreClient) {
-      coreClient.activeLinkId = confirmOutcome.link.linkId;
-      coreClient.pairedPeerDeviceId = offer.claimerDeviceId;
-      coreClient.subscriptionUid = confirmOutcome.link.subscriptionUid || null;
+    try {
+      const confirmOutcome = await this.confirmPairingOfferAtomic(
+        store,
+        offer,
+        {
+          deviceId: offer.claimerDeviceId,
+          publicKeySpkiBase64: offer.claimerPublicKeyBase64 || ''
+        },
+        () =>
+          this.pairingOffers.get(cleanCode) === offer &&
+          offer.status === 'CONFIRMING' &&
+          Date.now() <= offer.expiresAt &&
+          offer.ws.readyState === WebSocket.OPEN &&
+          Boolean(offer.claimerWs && offer.claimerWs.readyState === WebSocket.OPEN)
+      );
+
+      if (!confirmOutcome.ok || !confirmOutcome.link || !confirmOutcome.authorization) {
+        if (this.pairingOffers.get(cleanCode) === offer) {
+          if (
+            Date.now() > offer.expiresAt ||
+            offer.ws.readyState !== WebSocket.OPEN ||
+            !offer.claimerWs ||
+            offer.claimerWs.readyState !== WebSocket.OPEN ||
+            confirmOutcome.code === 'OFFER_NO_LONGER_VALID' ||
+            confirmOutcome.code === 'OFFER_ALREADY_CLAIMED' ||
+            confirmOutcome.code === 'STALE_PAIRING_OFFER' ||
+            confirmOutcome.code === 'CORE_REVOKED'
+          ) {
+            this.pairingOffers.delete(cleanCode);
+          } else if (offer.status === 'CONFIRMING') {
+            offer.status = 'SAS_PENDING';
+          }
+        }
+        const errPayload = {
+          type: 'PAIRING_ERROR',
+          code: offer.code,
+          linkId: offer.linkId,
+          error: confirmOutcome.code || 'PAIRING_PERSIST_FAILED',
+          message: confirmOutcome.reason || 'No se pudo persistir la vinculación.',
+          ...(confirmOutcome.subscriptionStatus
+            ? { subscriptionStatus: confirmOutcome.subscriptionStatus }
+            : {})
+        };
+        if (offer.ws.readyState === WebSocket.OPEN) this.sendJson(offer.ws, errPayload);
+        if (offer.claimerWs && offer.claimerWs.readyState === WebSocket.OPEN) this.sendJson(offer.claimerWs, errPayload);
+        return;
+      }
+
+      const stillCurrentOffer =
+        this.pairingOffers.get(cleanCode) === offer &&
+        offer.status === 'CONFIRMING' &&
+        offer.ws.readyState === WebSocket.OPEN &&
+        Boolean(offer.claimerWs && offer.claimerWs.readyState === WebSocket.OPEN);
+
+      if (this.pairingOffers.get(cleanCode) === offer) {
+        this.pairingOffers.delete(cleanCode);
+      }
+
+      if (!stillCurrentOffer) {
+        return;
+      }
+
+      const coreClient = this.clients.get(offer.initiatorDeviceId);
+      if (coreClient && coreClient.ws === offer.ws) {
+        coreClient.activeLinkId = confirmOutcome.link.linkId;
+        coreClient.pairedPeerDeviceId = offer.claimerDeviceId;
+        coreClient.subscriptionUid = confirmOutcome.link.subscriptionUid || null;
+      }
+
+      const termClient = this.clients.get(offer.claimerDeviceId);
+      if (termClient && termClient.ws === offer.claimerWs) {
+        termClient.activeLinkId = confirmOutcome.link.linkId;
+        termClient.pairedPeerDeviceId = offer.initiatorDeviceId;
+        termClient.subscriptionUid = confirmOutcome.link.subscriptionUid || null;
+      }
+
+      const confirmedPayload = {
+        type: 'PAIRING_CONFIRMED',
+        code: offer.code,
+        link: confirmOutcome.link,
+        authorization: confirmOutcome.authorization,
+        subscriptionStatus: confirmOutcome.subscriptionStatus,
+        peerOnline: true,
+        timestamp: Date.now()
+      };
+
+      if (offer.ws.readyState === WebSocket.OPEN) this.sendJson(offer.ws, confirmedPayload);
+      if (offer.claimerWs && offer.claimerWs.readyState === WebSocket.OPEN) this.sendJson(offer.claimerWs, confirmedPayload);
+    } catch (err) {
+      if (this.pairingOffers.get(cleanCode) === offer && offer.status === 'CONFIRMING') {
+        offer.status = 'SAS_PENDING';
+      }
+      throw err;
     }
-
-    const termClient = this.clients.get(offer.claimerDeviceId);
-    if (termClient) {
-      termClient.activeLinkId = confirmOutcome.link.linkId;
-      termClient.pairedPeerDeviceId = offer.initiatorDeviceId;
-      termClient.subscriptionUid = confirmOutcome.link.subscriptionUid || null;
-    }
-
-    const confirmedPayload = {
-      type: 'PAIRING_CONFIRMED',
-      code: cleanCode,
-      link: confirmOutcome.link,
-      authorization: confirmOutcome.authorization,
-      subscriptionStatus: confirmOutcome.subscriptionStatus,
-      peerOnline: true,
-      timestamp: Date.now()
-    };
-
-    if (offer.ws.readyState === WebSocket.OPEN) this.sendJson(offer.ws, confirmedPayload);
-    if (offer.claimerWs && offer.claimerWs.readyState === WebSocket.OPEN) this.sendJson(offer.claimerWs, confirmedPayload);
   }
 
   private handlePairingCancel(ws: WebSocket, msg: Record<string, any>) {
@@ -1374,11 +1864,15 @@ export class VelRelayServer {
     const offer = this.pairingOffers.get(cleanCode);
     if (!offer) return;
     if (offer.initiatorDeviceId !== sender.deviceId && offer.claimerDeviceId !== sender.deviceId) return;
+    if (offer.status === 'CONFIRMING') return;
 
-    this.pairingOffers.delete(cleanCode);
+    if (this.pairingOffers.get(cleanCode) === offer) {
+      this.pairingOffers.delete(cleanCode);
+    }
     const cancelMsg = {
       type: 'PAIRING_CANCELLED',
-      code: cleanCode,
+      code: offer.code,
+      linkId: offer.linkId,
       cancelledBy: sender.deviceId,
       reason: String(msg.reason || 'CANCELLED_BY_PEER'),
       timestamp: Date.now()
