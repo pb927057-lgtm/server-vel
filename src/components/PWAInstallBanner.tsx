@@ -13,11 +13,11 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ pwa, compact
   if (pwa.isInstalled) {
     return (
       <span
-        className="px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/30 shrink-0"
-        title="VEL se está ejecutando como aplicación PWA instalada"
+        className="px-2.5 min-h-[36px] rounded-xl text-[11px] font-semibold flex items-center gap-1.5 bg-[#10B981]/15 text-[#10B981] border border-[#10B981]/30 shrink-0"
+        title="VEL se estÃ¡ ejecutando como aplicaciÃ³n instalada"
       >
         <CheckCircle className="w-3.5 h-3.5" />
-        <span className="hidden sm:inline">PWA instalada</span>
+        <span className="hidden sm:inline">App instalada</span>
       </span>
     );
   }
@@ -40,61 +40,63 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ pwa, compact
         onClick={() => void handleClick()}
         className={
           compact
-            ? 'px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 bg-[#10B981] hover:bg-[#059669] text-[#0B1220] transition-all cursor-pointer shadow-md shrink-0'
-            : 'w-full h-10 rounded-xl bg-[#10B981] hover:bg-[#059669] text-[#0B1220] font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer shadow-md'
+            ? 'px-3 min-h-[40px] rounded-xl text-xs font-bold flex items-center gap-1.5 bg-[#10B981] hover:bg-[#059669] text-[#0B1220] transition-all cursor-pointer shadow-md shrink-0'
+            : 'w-full min-h-[48px] rounded-2xl bg-[#10B981] hover:bg-[#059669] text-[#0B1220] font-bold text-sm flex items-center justify-center gap-2 transition-all cursor-pointer shadow-md'
         }
-        title="Instalar aplicación web PWA en este dispositivo"
+        title="Instalar VEL en la pantalla principal de este telÃ©fono"
       >
-        <Download className="w-3.5 h-3.5" />
-        <span>{compact ? 'Instalar VEL' : 'Instalar aplicación VEL (PWA)'}</span>
+        <Download className="w-4 h-4" />
+        <span>{compact ? 'Instalar' : 'Instalar aplicaciÃ³n VEL'}</span>
       </button>
 
       {showManualModal && (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] flex items-center justify-center p-4">
-          <div className="max-w-sm w-full bg-[#111C2E] border border-[#22324C] rounded-2xl p-5 space-y-4 shadow-2xl text-xs">
-            <div className="flex items-center justify-between border-b border-[#22324C] pb-2.5">
-              <div className="flex items-center gap-2 text-[#00CFE8] font-bold text-sm">
+        <div
+          className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[100] flex items-end sm:items-center justify-center sm:p-4"
+          onClick={() => setShowManualModal(false)}
+        >
+          <div
+            className="max-w-sm w-full bg-[#111C2E] border-t sm:border border-[#22324C] rounded-t-3xl sm:rounded-3xl p-5 space-y-4 shadow-2xl text-sm"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[#22324C] pb-3">
+              <div className="flex items-center gap-2 text-[#00CFE8] font-bold">
                 <Smartphone className="w-4 h-4" />
-                <span>Instalar VEL en tu teléfono</span>
+                <span>Instalar VEL en tu telÃ©fono</span>
               </div>
               <button
                 type="button"
                 onClick={() => setShowManualModal(false)}
-                className="text-[#94A3B8] hover:text-white cursor-pointer"
+                className="min-w-[44px] min-h-[44px] rounded-xl text-[#94A3B8] hover:text-white flex items-center justify-center cursor-pointer"
                 aria-label="Cerrar"
               >
-                <X className="w-4 h-4" />
+                <X className="w-5 h-5" />
               </button>
             </div>
 
             {pwa.isIOS ? (
-              <div className="space-y-2 text-[#94A3B8] leading-relaxed">
-                <p className="text-white font-semibold">Instrucciones para Safari (iOS / iPadOS):</p>
-                <ol className="list-decimal list-inside space-y-1">
-                  <li>Abre esta página en <strong className="text-white">Safari</strong>.</li>
-                  <li>Toca el ícono <strong className="text-white">Compartir</strong> (cuadrado con flecha hacia arriba).</li>
-                  <li>Selecciona <strong className="text-[#00CFE8]">"Agregar a inicio"</strong> y confirma con <strong className="text-white">Agregar</strong>.</li>
+              <div className="space-y-2 text-[#CBD5E1] text-xs leading-relaxed">
+                <p className="text-white font-semibold">En Safari (iPhone / iPad):</p>
+                <ol className="list-decimal list-inside space-y-1.5">
+                  <li>Toca el Ã­cono <strong className="text-white">Compartir</strong> (cuadrado con flecha).</li>
+                  <li>Elige <strong className="text-[#00CFE8]">"Agregar a inicio"</strong>.</li>
+                  <li>Toca <strong className="text-white">Agregar</strong> y abre VEL desde su Ã­cono.</li>
                 </ol>
               </div>
             ) : (
-              <div className="space-y-2 text-[#94A3B8] leading-relaxed">
-                <p className="text-white font-semibold">Instrucciones para Chrome / Edge (Android o escritorio):</p>
-                <ol className="list-decimal list-inside space-y-1">
-                  <li>Abre el menú del navegador (tres puntos <strong className="text-white">⋮</strong> arriba a la derecha).</li>
-                  <li>Elige <strong className="text-[#00CFE8]">"Instalar aplicación"</strong> o <strong className="text-white">"Agregar a la pantalla principal"</strong>.</li>
-                  <li>Confirma para crear el ícono directo de <strong className="text-white">VEL</strong> sin barra de navegador.</li>
+              <div className="space-y-2 text-[#CBD5E1] text-xs leading-relaxed">
+                <p className="text-white font-semibold">En Chrome / Android:</p>
+                <ol className="list-decimal list-inside space-y-1.5">
+                  <li>Toca los tres puntos <strong className="text-white">â‹®</strong> arriba a la derecha.</li>
+                  <li>Elige <strong className="text-[#00CFE8]">"Instalar aplicaciÃ³n"</strong> o <strong className="text-white">"Agregar a la pantalla principal"</strong>.</li>
+                  <li>Confirma y abre VEL desde el Ã­cono creado en tu telÃ©fono.</li>
                 </ol>
               </div>
             )}
 
-            <p className="text-[11px] text-[#94A3B8] bg-[#0B1220] border border-[#22324C] p-2.5 rounded-xl">
-              Nota: VEL funciona como aplicación web progresiva (PWA) directamente desde este dominio oficial. No requiere instalar archivos APK ni descargas ZIP externas.
-            </p>
-
             <button
               type="button"
               onClick={() => setShowManualModal(false)}
-              className="w-full h-9 rounded-xl bg-[#00CFE8] text-[#0B1220] font-bold text-xs cursor-pointer"
+              className="w-full min-h-[48px] rounded-2xl bg-[#00CFE8] text-[#0B1220] font-bold text-sm cursor-pointer"
             >
               Entendido
             </button>
@@ -111,7 +113,7 @@ export const OfflineIndicator: React.FC<{ isOnline: boolean }> = ({ isOnline }) 
     <div className="bg-[#F59E0B]/15 border-b border-[#F59E0B]/40 text-[#FCD34D] px-4 py-2 text-xs flex items-center justify-center gap-2 text-center">
       <WifiOff className="w-3.5 h-3.5 shrink-0" />
       <span>
-        <strong>Sin conexión a internet:</strong> el Relay y Firebase están en espera; VEL CORE mantiene accesible su bóveda local cifrada.
+        <strong>SIN CONEXIÃ“N:</strong> tus notas y archivos permanecen guardados localmente hasta que decidas reintentar cuando vuelva internet.
       </span>
     </div>
   );
@@ -126,15 +128,48 @@ export const SWUpdateBanner: React.FC<{
     <div className="bg-[#00CFE8]/15 border-b border-[#00CFE8]/40 text-white px-4 py-2 text-xs flex items-center justify-center gap-3 flex-wrap">
       <span className="flex items-center gap-1.5">
         <RefreshCw className="w-3.5 h-3.5 text-[#00CFE8]" />
-        <span>Hay una nueva versión oficial de <strong>VEL</strong> lista para aplicar.</span>
+        <span>Hay una actualizaciÃ³n de <strong>VEL</strong> lista.</span>
       </span>
       <button
         type="button"
         onClick={() => void onUpdate()}
-        className="px-3 py-1 rounded-lg bg-[#00CFE8] hover:bg-[#00b8ce] text-[#0B1220] font-bold text-[11px] cursor-pointer"
+        className="px-3 min-h-[36px] rounded-xl bg-[#00CFE8] hover:bg-[#00b8ce] text-[#0B1220] font-bold text-xs cursor-pointer"
       >
-        Actualizar ahora
+        Actualizar
       </button>
     </div>
   );
 };
+
+
+
+
+Nuevo
+v6.9.6
+
+›
+Next
+Herramientas
+APRENDER E INVESTIGAR
+
+Mind map
+
+Study Map
+
+Book Map
+ESCRITURA Y SEO
+
+Product Description Writer
+
+SEO Content Optimizer
+
+Instant SEO Blog
+
+The Humanizer
+
+SEO Topic Cluster Map
+AUDIO
+
+Podcast Studio
+
+Music Generator
