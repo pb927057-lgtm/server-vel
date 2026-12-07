@@ -930,7 +930,13 @@ export async function revokeDeviceAuthorizationAtomic(
     const targetTerminalId = String(input.targetTerminalId || core.pairedPeerDeviceId || '').trim();
     const activeLinkId = core.activeLinkId || null;
 
-    let terminal = targetTerminalId ? await ctx.getDevice(targetTerminalId) : null;
+    const terminal = targetTerminalId ? await ctx.getDevice(targetTerminalId) : null;
+    const linkIdToRevoke = activeLinkId || terminal?.activeLinkId || null;
+
+    // Firestore exige completar todas las lecturas antes de ejecutar la primera escritura.
+    const existingLink = linkIdToRevoke ? await ctx.getLink(linkIdToRevoke) : null;
+    const existingAuth = linkIdToRevoke ? await ctx.getAuthorizationByLink(linkIdToRevoke) : null;
+
     if (terminal && terminal.authUid && terminal.status !== 'revoked') {
       ctx.updateDevice(terminal.deviceId, {
         status: 'revoked',
@@ -951,26 +957,21 @@ export async function revokeDeviceAuthorizationAtomic(
       });
     }
 
-    const linkIdToRevoke = activeLinkId || terminal?.activeLinkId || null;
-    if (linkIdToRevoke) {
-      const existingLink = await ctx.getLink(linkIdToRevoke);
-      if (existingLink) {
-        ctx.updateLink?.(linkIdToRevoke, {
-          status: 'revoked',
-          revokedAt: nowIso,
-          revokedByDeviceId: coreDeviceId,
-          revocationReason: revReason
-        });
-      }
-      const existingAuth = await ctx.getAuthorizationByLink(linkIdToRevoke);
-      if (existingAuth) {
-        ctx.updateAuthorization?.(linkIdToRevoke, {
-          status: 'revoked',
-          revokedAt: nowIso,
-          revokedByDeviceId: coreDeviceId,
-          lastActivityAt: nowIso
-        });
-      }
+    if (linkIdToRevoke && existingLink) {
+      ctx.updateLink?.(linkIdToRevoke, {
+        status: 'revoked',
+        revokedAt: nowIso,
+        revokedByDeviceId: coreDeviceId,
+        revocationReason: revReason
+      });
+    }
+    if (linkIdToRevoke && existingAuth) {
+      ctx.updateAuthorization?.(linkIdToRevoke, {
+        status: 'revoked',
+        revokedAt: nowIso,
+        revokedByDeviceId: coreDeviceId,
+        lastActivityAt: nowIso
+      });
     }
 
     const corePatch: Partial<DeviceRecord> = {
