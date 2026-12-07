@@ -393,6 +393,47 @@ async function runAllRelayTests() {
 
     console.log('\n[PRUEBA 5] Revocación remota y bloqueo persistente tras reinicio...');
     coreWs = await authenticateDirectSocket(serverUrl, coreRec, 'tok-uid-core-1', null, validHeaders);
+
+    const unrelatedMat = await generateDeviceCryptoMaterial('TERMINAL');
+    const unrelatedTerminal: DeviceRecord = {
+      ...termRec,
+      deviceId: unrelatedMat.deviceId,
+      authUid: 'uid-term-unrelated',
+      publicKeySpkiBase64: unrelatedMat.publicKeySpkiBase64,
+      signingPublicKeySpkiBase64: unrelatedMat.signingPublicKeySpkiBase64,
+      fingerprint: unrelatedMat.fingerprint,
+      status: 'registered',
+      activeLinkId: null,
+      pairedPeerDeviceId: null,
+      revokedAt: null,
+      revokedReason: null
+    };
+    db.devices.set(unrelatedTerminal.deviceId, unrelatedTerminal);
+
+    const unrelatedRevocationRejected = await withTimeout(
+      new Promise<boolean>((resolve) => {
+        const onMessage = (raw: WebSocket.RawData) => {
+          const d = JSON.parse(raw.toString());
+          if (d.type === 'ERROR' && d.error === 'PEER_MISMATCH') {
+            coreWs!.off('message', onMessage);
+            resolve(true);
+          }
+        };
+        coreWs!.on('message', onMessage);
+        coreWs!.send(JSON.stringify({
+          type: 'REVOKE_DEVICE',
+          coreId: coreRec.deviceId,
+          targetTerminalId: unrelatedTerminal.deviceId,
+          reason: 'Intento de revocación ajena'
+        }));
+      }),
+      2000,
+      'Rechazo de revocación de terminal ajeno'
+    );
+    if (!unrelatedRevocationRejected || db.devices.get(unrelatedTerminal.deviceId)?.status !== 'registered') {
+      throw new Error('CORE no debe poder revocar un terminal ajeno.');
+    }
+
     coreWs.send(
       JSON.stringify({
         type: 'REVOKE_DEVICE',
