@@ -340,6 +340,16 @@ export async function getAndRefreshDeviceSessionAtomic(
     }
 
     const nowIso = now.toISOString();
+
+    // Completar las lecturas de vínculo y autorización antes de actualizar lastSeenAt.
+    let activeLink: DeviceLinkRecord | null = null;
+    let activeAuthorization: AuthorizationRecord | null = null;
+
+    if (device.activeLinkId) {
+      activeLink = await ctx.getLink(device.activeLinkId);
+      activeAuthorization = await ctx.getAuthorizationByLink(device.activeLinkId);
+    }
+
     ctx.updateDevice(cleanId, {
       lastSeenAt: nowIso,
       updatedAt: nowIso
@@ -350,14 +360,6 @@ export async function getAndRefreshDeviceSessionAtomic(
       lastSeenAt: nowIso,
       updatedAt: nowIso
     };
-
-    let activeLink: DeviceLinkRecord | null = null;
-    let activeAuthorization: AuthorizationRecord | null = null;
-
-    if (device.activeLinkId) {
-      activeLink = await ctx.getLink(device.activeLinkId);
-      activeAuthorization = await ctx.getAuthorizationByLink(device.activeLinkId);
-    }
 
     return {
       ok: true,
@@ -927,10 +929,43 @@ export async function revokeDeviceAuthorizationAtomic(
       };
     }
 
-    const targetTerminalId = String(input.targetTerminalId || core.pairedPeerDeviceId || '').trim();
+    const requestedTerminalId = String(input.targetTerminalId || '').trim();
     const activeLinkId = core.activeLinkId || null;
 
-    let terminal = targetTerminalId ? await ctx.getDevice(targetTerminalId) : null;
+    // La identidad del terminal se obtiene del vínculo propiedad del CORE, nunca del
+    // identificador arbitrario enviado por el cliente.
+    const existingLink = activeLinkId ? await ctx.getLink(activeLinkId) : null;
+    if (
+      activeLinkId &&
+      (!existingLink ||
+        existingLink.coreDeviceId !== coreDeviceId ||
+        existingLink.terminalDeviceId !== core.pairedPeerDeviceId)
+    ) {
+      return {
+        ok: false,
+        statusCode: 409,
+        code: 'PAIRING_STATE_MISMATCH',
+        reason: 'El vínculo registrado no coincide con el dispositivo emparejado de VEL CORE.'
+      };
+    }
+
+    const linkedTerminalId = existingLink?.terminalDeviceId || core.pairedPeerDeviceId || '';
+    if (requestedTerminalId && requestedTerminalId !== linkedTerminalId) {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: 'PEER_MISMATCH',
+        reason: 'VEL CORE solo puede revocar el teléfono que figura vinculado a su propia identidad.'
+      };
+    }
+
+    const targetTerminalId = linkedTerminalId;
+    const terminal = targetTerminalId ? await ctx.getDevice(targetTerminalId) : null;
+    const linkIdToRevoke = activeLinkId;
+
+    // Todas las lecturas de la transacción terminan antes de la primera escritura.
+    const existingAuth = linkIdToRevoke ? await ctx.getAuthorizationByLink(linkIdToRevoke) : null;
+
     if (terminal && terminal.authUid && terminal.status !== 'revoked') {
       ctx.updateDevice(terminal.deviceId, {
         status: 'revoked',
@@ -951,26 +986,21 @@ export async function revokeDeviceAuthorizationAtomic(
       });
     }
 
-    const linkIdToRevoke = activeLinkId || terminal?.activeLinkId || null;
-    if (linkIdToRevoke) {
-      const existingLink = await ctx.getLink(linkIdToRevoke);
-      if (existingLink) {
-        ctx.updateLink?.(linkIdToRevoke, {
-          status: 'revoked',
-          revokedAt: nowIso,
-          revokedByDeviceId: coreDeviceId,
-          revocationReason: revReason
-        });
-      }
-      const existingAuth = await ctx.getAuthorizationByLink(linkIdToRevoke);
-      if (existingAuth) {
-        ctx.updateAuthorization?.(linkIdToRevoke, {
-          status: 'revoked',
-          revokedAt: nowIso,
-          revokedByDeviceId: coreDeviceId,
-          lastActivityAt: nowIso
-        });
-      }
+    if (linkIdToRevoke && existingLink) {
+      ctx.updateLink?.(linkIdToRevoke, {
+        status: 'revoked',
+        revokedAt: nowIso,
+        revokedByDeviceId: coreDeviceId,
+        revocationReason: revReason
+      });
+    }
+    if (linkIdToRevoke && existingAuth) {
+      ctx.updateAuthorization?.(linkIdToRevoke, {
+        status: 'revoked',
+        revokedAt: nowIso,
+        revokedByDeviceId: coreDeviceId,
+        lastActivityAt: nowIso
+      });
     }
 
     const corePatch: Partial<DeviceRecord> = {

@@ -11,8 +11,8 @@ Repositorio independiente del servidor Relay WebSocket (`relay-server.ts`) conec
 
 ## Configuración en Render (Web Service)
 - **Build Command:** `npm install`
-- **Start Command:** `npm run relay:start` *(también funciona `npm start`)*
-- **Health Check Path:** `/health` *(responde HTTP `200` con JSON `{"status":"UP","firebaseAdminConfigured":...}`)*
+- **Start Command:** `npm start` (equivalente a `npm run relay:start`). Ambos ejecutan `tsx relay-server.ts` desde la raíz del repositorio.
+- **Health Check Path:** `/health`. El estado `UP` confirma que el proceso HTTP está activo y que el servidor detecta la configuración de Firebase Admin; no constituye por sí solo una prueba de lectura/escritura en Firestore.
 
 ---
 
@@ -29,6 +29,7 @@ Repositorio independiente del servidor Relay WebSocket (`relay-server.ts`) conec
 
 ## Comandos locales de verificación
 - Instalar dependencias: `npm install`
-- Verificar TypeScript: `npm run build`
-- Ejecutar pruebas del Relay: `npm test`
+- Verificar el frontend: `npm run build`
+- Verificar tipos: `npm run lint`
+- Ejecutar pruebas automatizadas del Relay: `npm test` (`tsx test-relay.ts`)
 - Iniciar servidor Relay: `npm run relay:start`

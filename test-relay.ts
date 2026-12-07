@@ -15,7 +15,7 @@ import {
 import {
   generateDeviceCryptoMaterial,
   generateRandomDeviceId
-} from './crypto/deviceCrypto';
+} from './src/crypto/deviceCrypto';
 
 function withTimeout<T>(promise: Promise<T>, ms: number, errorMsg: string): Promise<T> {
   let timer: NodeJS.Timeout;
@@ -33,37 +33,52 @@ function createMemoryDeviceStore() {
 
   const store: DeviceTransactionStore = {
     async runTransaction<T>(fn: (ctx: DeviceTransactionContext) => Promise<T>): Promise<T> {
+      let hasWritten = false;
+      const assertReadBeforeWrite = () => {
+        if (hasWritten) {
+          throw new Error('Firestore transaction attempted a read after its first write.');
+        }
+      };
       const ctx: DeviceTransactionContext = {
         async getDevice(id) {
+          assertReadBeforeWrite();
           const d = devices.get(id);
           return d ? { ...d } : null;
         },
         createDevice(rec) {
+          hasWritten = true;
           devices.set(rec.deviceId, { ...rec });
         },
         updateDevice(id, patch) {
+          hasWritten = true;
           const cur = devices.get(id);
           if (cur) devices.set(id, { ...cur, ...patch });
         },
         async getLink(id) {
+          assertReadBeforeWrite();
           const l = links.get(id);
           return l ? { ...l } : null;
         },
         createLink(rec) {
+          hasWritten = true;
           links.set(rec.linkId, { ...rec });
         },
         updateLink(id, patch) {
+          hasWritten = true;
           const cur = links.get(id);
           if (cur) links.set(id, { ...cur, ...patch });
         },
         async getAuthorizationByLink(id) {
+          assertReadBeforeWrite();
           const a = authorizations.get(id);
           return a ? { ...a } : null;
         },
         createAuthorization(rec) {
+          hasWritten = true;
           authorizations.set(rec.authorizationId, { ...rec });
         },
         updateAuthorization(id, patch) {
+          hasWritten = true;
           const cur = authorizations.get(id);
           if (cur) authorizations.set(id, { ...cur, ...patch });
         }
@@ -146,6 +161,20 @@ async function runAllRelayTests() {
     heartbeatIntervalMs: 60_000
   });
   const port = await server.start();
+  const healthResponse = await fetch(`http://127.0.0.1:${port}/health`);
+  const healthPayload = await healthResponse.json() as {
+    status?: string;
+    firebaseAdminConfigured?: boolean;
+    firestoreReadConnectivity?: string;
+  };
+  if (
+    healthPayload.status !== 'UP' ||
+    healthPayload.firebaseAdminConfigured !== true ||
+    healthPayload.firestoreReadConnectivity !== 'CUSTOM_STORE'
+  ) {
+    throw new Error('El endpoint /health no informa correctamente el estado del almacén de prueba.');
+  }
+  console.log('✓ [PASS] /health distingue almacén de prueba de conectividad Firestore real.');
   const serverUrl = `ws://127.0.0.1:${port}`;
   const validHeaders = { Origin: 'https://vel-core-cloudflare-01.pb927057.workers.dev' };
 
@@ -203,6 +232,7 @@ async function runAllRelayTests() {
 
   let coreWs: WebSocket | null = null;
   let termWs: WebSocket | null = null;
+  const auxiliaryServers: VelRelayServer[] = [];
 
   try {
     console.log('[PRUEBA 1] Rechazo de origen no autorizado...');
@@ -377,6 +407,47 @@ async function runAllRelayTests() {
 
     console.log('\n[PRUEBA 5] Revocación remota y bloqueo persistente tras reinicio...');
     coreWs = await authenticateDirectSocket(serverUrl, coreRec, 'tok-uid-core-1', null, validHeaders);
+
+    const unrelatedMat = await generateDeviceCryptoMaterial('TERMINAL');
+    const unrelatedTerminal: DeviceRecord = {
+      ...termRec,
+      deviceId: unrelatedMat.deviceId,
+      authUid: 'uid-term-unrelated',
+      publicKeySpkiBase64: unrelatedMat.publicKeySpkiBase64,
+      signingPublicKeySpkiBase64: unrelatedMat.signingPublicKeySpkiBase64,
+      fingerprint: unrelatedMat.fingerprint,
+      status: 'registered',
+      activeLinkId: null,
+      pairedPeerDeviceId: null,
+      revokedAt: null,
+      revokedReason: null
+    };
+    db.devices.set(unrelatedTerminal.deviceId, unrelatedTerminal);
+
+    const unrelatedRevocationRejected = await withTimeout(
+      new Promise<boolean>((resolve) => {
+        const onMessage = (raw: WebSocket.RawData) => {
+          const d = JSON.parse(raw.toString());
+          if (d.type === 'ERROR' && d.error === 'PEER_MISMATCH') {
+            coreWs!.off('message', onMessage);
+            resolve(true);
+          }
+        };
+        coreWs!.on('message', onMessage);
+        coreWs!.send(JSON.stringify({
+          type: 'REVOKE_DEVICE',
+          coreId: coreRec.deviceId,
+          targetTerminalId: unrelatedTerminal.deviceId,
+          reason: 'Intento de revocación ajena'
+        }));
+      }),
+      2000,
+      'Rechazo de revocación de terminal ajeno'
+    );
+    if (!unrelatedRevocationRejected || db.devices.get(unrelatedTerminal.deviceId)?.status !== 'registered') {
+      throw new Error('CORE no debe poder revocar un terminal ajeno.');
+    }
+
     coreWs.send(
       JSON.stringify({
         type: 'REVOKE_DEVICE',
@@ -409,6 +480,7 @@ async function runAllRelayTests() {
       allowedOrigins: ['https://vel-core-cloudflare-01.pb927057.workers.dev'],
       heartbeatIntervalMs: 60_000
     });
+    auxiliaryServers.push(server2);
     const port2 = await server2.start();
     const blockedAfterRestart = await new Promise<boolean>((resolve) => {
       const s = new WebSocket(`ws://127.0.0.1:${port2}`, { headers: validHeaders });
@@ -430,6 +502,7 @@ async function runAllRelayTests() {
     });
     if (!blockedAfterRestart) throw new Error('Terminal revocado no fue bloqueado tras reinicio');
     await server2.stop();
+    auxiliaryServers.splice(auxiliaryServers.indexOf(server2), 1);
 
     console.log('\n[PRUEBA 6] Pausa automática al vencer suscripción mensual y reactivación sin re-emparejar...');
     const subDb = createMemoryDeviceStore();
@@ -527,6 +600,7 @@ async function runAllRelayTests() {
       allowedOrigins: ['https://vel-core-cloudflare-01.pb927057.workers.dev'],
       heartbeatIntervalMs: 60_000
     });
+    auxiliaryServers.push(server3);
     const port3 = await server3.start();
     const url3 = `ws://127.0.0.1:${port3}`;
 
@@ -609,6 +683,7 @@ async function runAllRelayTests() {
     sCore.close();
     sTermRenewed.close();
     await server3.stop();
+    auxiliaryServers.splice(auxiliaryServers.indexOf(server3), 1);
 
     if (fs.existsSync(testDataDir)) {
       fs.rmSync(testDataDir, { recursive: true, force: true });
@@ -616,11 +691,19 @@ async function runAllRelayTests() {
     console.log(' -> PASÓ: Suscripción vencida pausa Relay sin revocar y se reactiva al renovar.');
     console.log('\n=== RESULTADO FINAL: TODAS LAS PRUEBAS DE server-vel/test-relay.ts PASARON ===\n');
   } finally {
+    coreWs?.close();
+    termWs?.close();
+    for (const auxiliaryServer of auxiliaryServers) {
+      try {
+        await auxiliaryServer.stop();
+      } catch {}
+    }
     try {
-      coreWs?.close();
-      termWs?.close();
       await server.stop();
     } catch {}
+    if (fs.existsSync(testDataDir)) {
+      fs.rmSync(testDataDir, { recursive: true, force: true });
+    }
   }
 }
 

@@ -8,8 +8,10 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit",
-    "relay:start": "tsx server-vel/relay-server.ts"
+    "lint": "tsc --noEmit -p tsconfig.relay.json",
+    "relay:start": "tsx relay-server.ts",
+    "start": "tsx relay-server.ts",
+    "test": "tsx test-relay.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

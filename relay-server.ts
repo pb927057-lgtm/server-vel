@@ -181,6 +181,7 @@ export class VelRelayServer {
   private authorizations = new Map<string, AuthorizationRecord>();
   private revocations = new Map<string, RevocationRecord>();
   private pairingOffers = new Map<string, EphemeralPairingOffer>();
+  private firestoreReadConnectivity: 'NOT_CHECKED' | 'NOT_CONFIGURED' | 'CONNECTED' | 'ERROR' | 'CUSTOM_STORE' = 'NOT_CHECKED';
 
   constructor(portOrOptions: number | VelRelayServerOptions = 8080, storageDir?: string) {
     if (typeof portOrOptions === 'object' && portOrOptions !== null) {
@@ -204,7 +205,9 @@ export class VelRelayServer {
         maxClockSkewMs: portOrOptions.maxClockSkewMs ?? DEFAULT_CLOCK_SKEW_MS
       };
     } else {
-      this.port = portOrOptions;
+      this.port = typeof portOrOptions === 'number'
+        ? portOrOptions
+        : parseInt(process.env.RELAY_PORT || '8080', 10);
       this.dataDir = storageDir || path.join(process.cwd(), 'data');
       this.options = {
         maxConnections: DEFAULT_MAX_CONNECTIONS,
@@ -234,6 +237,33 @@ export class VelRelayServer {
 
     this.authFile = path.join(this.dataDir, 'authorizations.json');
     this.revFile = path.join(this.dataDir, 'revocations.json');
+  }
+
+  private async probeFirestoreReadAccess(): Promise<void> {
+    if (this.customDeviceStore) {
+      this.firestoreReadConnectivity = 'CUSTOM_STORE';
+      return;
+    }
+
+    const hasCreds = this.customHasDbCredentials
+      ? this.customHasDbCredentials()
+      : hasFirebaseAdminCredentials();
+    if (!hasCreds) {
+      this.firestoreReadConnectivity = 'NOT_CONFIGURED';
+      return;
+    }
+
+    try {
+      // Lectura de un documento técnico fijo: no crea ni modifica datos de usuarios.
+      // Una respuesta vacía también confirma que Firestore respondió correctamente.
+      await getAdminDb().collection('_vel_system_health').doc('firestore_read_probe').get();
+      this.firestoreReadConnectivity = 'CONNECTED';
+      this.logEvent('FIRESTORE_READ_PROBE_OK');
+    } catch (err: any) {
+      this.firestoreReadConnectivity = 'ERROR';
+      const code = typeof err?.code === 'string' ? err.code : 'unknown';
+      this.logEvent('FIRESTORE_READ_PROBE_FAILED', { code });
+    }
   }
 
   private getDeviceStore(): DeviceTransactionStore | null {
@@ -418,6 +448,7 @@ export class VelRelayServer {
               activeConnections: this.clients.size,
               pendingPairingOffers: this.pairingOffers.size,
               firebaseAdminConfigured: hasCreds || Boolean(this.customDeviceStore),
+              firestoreReadConnectivity: this.firestoreReadConnectivity,
               uptimeSeconds: Math.floor((Date.now() - this.startedAt) / 1000)
             })
           );
@@ -574,6 +605,7 @@ export class VelRelayServer {
         const address = this.server?.address();
         const actualPort = typeof address === 'object' && address ? address.port : this.port;
         this.port = actualPort;
+        void this.probeFirestoreReadAccess();
         resolve(actualPort);
       });
     });
@@ -752,7 +784,7 @@ export class VelRelayServer {
     }
 
     const tokenRes = await this.verifyFirebaseToken(firebaseIdToken);
-    if (!tokenRes.authenticated) {
+    if (tokenRes.authenticated === false) {
       this.logEvent('AUTH_REJECTED_TOKEN', { deviceId, reason: tokenRes.reason });
       this.sendJson(ws, {
         type: 'AUTH_ERROR',
