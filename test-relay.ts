@@ -203,6 +203,7 @@ async function runAllRelayTests() {
 
   let coreWs: WebSocket | null = null;
   let termWs: WebSocket | null = null;
+  const auxiliaryServers: VelRelayServer[] = [];
 
   try {
     console.log('[PRUEBA 1] Rechazo de origen no autorizado...');
@@ -409,6 +410,7 @@ async function runAllRelayTests() {
       allowedOrigins: ['https://vel-core-cloudflare-01.pb927057.workers.dev'],
       heartbeatIntervalMs: 60_000
     });
+    auxiliaryServers.push(server2);
     const port2 = await server2.start();
     const blockedAfterRestart = await new Promise<boolean>((resolve) => {
       const s = new WebSocket(`ws://127.0.0.1:${port2}`, { headers: validHeaders });
@@ -430,6 +432,7 @@ async function runAllRelayTests() {
     });
     if (!blockedAfterRestart) throw new Error('Terminal revocado no fue bloqueado tras reinicio');
     await server2.stop();
+    auxiliaryServers.splice(auxiliaryServers.indexOf(server2), 1);
 
     console.log('\n[PRUEBA 6] Pausa automática al vencer suscripción mensual y reactivación sin re-emparejar...');
     const subDb = createMemoryDeviceStore();
@@ -527,6 +530,7 @@ async function runAllRelayTests() {
       allowedOrigins: ['https://vel-core-cloudflare-01.pb927057.workers.dev'],
       heartbeatIntervalMs: 60_000
     });
+    auxiliaryServers.push(server3);
     const port3 = await server3.start();
     const url3 = `ws://127.0.0.1:${port3}`;
 
@@ -609,6 +613,7 @@ async function runAllRelayTests() {
     sCore.close();
     sTermRenewed.close();
     await server3.stop();
+    auxiliaryServers.splice(auxiliaryServers.indexOf(server3), 1);
 
     if (fs.existsSync(testDataDir)) {
       fs.rmSync(testDataDir, { recursive: true, force: true });
@@ -616,11 +621,19 @@ async function runAllRelayTests() {
     console.log(' -> PASÓ: Suscripción vencida pausa Relay sin revocar y se reactiva al renovar.');
     console.log('\n=== RESULTADO FINAL: TODAS LAS PRUEBAS DE server-vel/test-relay.ts PASARON ===\n');
   } finally {
+    coreWs?.close();
+    termWs?.close();
+    for (const auxiliaryServer of auxiliaryServers) {
+      try {
+        await auxiliaryServer.stop();
+      } catch {}
+    }
     try {
-      coreWs?.close();
-      termWs?.close();
       await server.stop();
     } catch {}
+    if (fs.existsSync(testDataDir)) {
+      fs.rmSync(testDataDir, { recursive: true, force: true });
+    }
   }
 }
 
