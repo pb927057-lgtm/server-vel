@@ -204,7 +204,9 @@ export class VelRelayServer {
         maxClockSkewMs: portOrOptions.maxClockSkewMs ?? DEFAULT_CLOCK_SKEW_MS
       };
     } else {
-      this.port = portOrOptions;
+      this.port = typeof portOrOptions === 'number'
+        ? portOrOptions
+        : parseInt(process.env.RELAY_PORT || '8080', 10);
       this.dataDir = storageDir || path.join(process.cwd(), 'data');
       this.options = {
         maxConnections: DEFAULT_MAX_CONNECTIONS,
@@ -752,7 +754,7 @@ export class VelRelayServer {
     }
 
     const tokenRes = await this.verifyFirebaseToken(firebaseIdToken);
-    if (!tokenRes.authenticated) {
+    if (tokenRes.authenticated === false) {
       this.logEvent('AUTH_REJECTED_TOKEN', { deviceId, reason: tokenRes.reason });
       this.sendJson(ws, {
         type: 'AUTH_ERROR',
