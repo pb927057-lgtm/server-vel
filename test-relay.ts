@@ -33,37 +33,52 @@ function createMemoryDeviceStore() {
 
   const store: DeviceTransactionStore = {
     async runTransaction<T>(fn: (ctx: DeviceTransactionContext) => Promise<T>): Promise<T> {
+      let hasWritten = false;
+      const assertReadBeforeWrite = () => {
+        if (hasWritten) {
+          throw new Error('Firestore transaction attempted a read after its first write.');
+        }
+      };
       const ctx: DeviceTransactionContext = {
         async getDevice(id) {
+          assertReadBeforeWrite();
           const d = devices.get(id);
           return d ? { ...d } : null;
         },
         createDevice(rec) {
+          hasWritten = true;
           devices.set(rec.deviceId, { ...rec });
         },
         updateDevice(id, patch) {
+          hasWritten = true;
           const cur = devices.get(id);
           if (cur) devices.set(id, { ...cur, ...patch });
         },
         async getLink(id) {
+          assertReadBeforeWrite();
           const l = links.get(id);
           return l ? { ...l } : null;
         },
         createLink(rec) {
+          hasWritten = true;
           links.set(rec.linkId, { ...rec });
         },
         updateLink(id, patch) {
+          hasWritten = true;
           const cur = links.get(id);
           if (cur) links.set(id, { ...cur, ...patch });
         },
         async getAuthorizationByLink(id) {
+          assertReadBeforeWrite();
           const a = authorizations.get(id);
           return a ? { ...a } : null;
         },
         createAuthorization(rec) {
+          hasWritten = true;
           authorizations.set(rec.authorizationId, { ...rec });
         },
         updateAuthorization(id, patch) {
+          hasWritten = true;
           const cur = authorizations.get(id);
           if (cur) authorizations.set(id, { ...cur, ...patch });
         }
