@@ -15,7 +15,7 @@ import {
 import {
   generateDeviceCryptoMaterial,
   generateRandomDeviceId
-} from './crypto/deviceCrypto';
+} from './src/crypto/deviceCrypto';
 
 function withTimeout<T>(promise: Promise<T>, ms: number, errorMsg: string): Promise<T> {
   let timer: NodeJS.Timeout;
