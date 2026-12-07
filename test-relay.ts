@@ -161,6 +161,20 @@ async function runAllRelayTests() {
     heartbeatIntervalMs: 60_000
   });
   const port = await server.start();
+  const healthResponse = await fetch(`http://127.0.0.1:${port}/health`);
+  const healthPayload = await healthResponse.json() as {
+    status?: string;
+    firebaseAdminConfigured?: boolean;
+    firestoreReadConnectivity?: string;
+  };
+  if (
+    healthPayload.status !== 'UP' ||
+    healthPayload.firebaseAdminConfigured !== true ||
+    healthPayload.firestoreReadConnectivity !== 'CUSTOM_STORE'
+  ) {
+    throw new Error('El endpoint /health no informa correctamente el estado del almacén de prueba.');
+  }
+  console.log('✓ [PASS] /health distingue almacén de prueba de conectividad Firestore real.');
   const serverUrl = `ws://127.0.0.1:${port}`;
   const validHeaders = { Origin: 'https://vel-core-cloudflare-01.pb927057.workers.dev' };
 
