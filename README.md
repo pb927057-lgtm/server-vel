@@ -1,76 +1,58 @@
-# VEL 0.1 — Sistema Móvil Criptográfico E2EE (Android Nativo)
+# VEL 0.1 — Relay y módulo Android en desarrollo
 
-Aplicación nativa de seguridad y soberanía digital para Android desarrollada en **Kotlin** con **Jetpack Compose**, arquitectura de dos dispositivos emparejados de extremo a extremo (**VEL CORE** y **VEL MÓVIL**), cifrado simétrico autenticado **AES-256-GCM**, derivación de claves con **ECDH P-256 + HKDF**, y confirmación visual contra ataques de intermediario (Man-In-The-Middle) mediante código corto **SAS** (Short Authentication String).
+Este repositorio contiene principalmente el servidor **WebSocket Relay** de VEL 0.1 y, además, un subproyecto Android en Kotlin/Jetpack Compose.
 
----
+La aplicación que actualmente se desarrolla y valida como producto principal de VEL 0.1 está en el repositorio `pb927057-lgtm/vel-core-cloudflare-01` y se publica como **PWA** mediante Cloudflare. No debe confundirse ese producto con el subproyecto Android de este repositorio.
 
-## Estructura del Proyecto Gradle (Estándar Nativo)
+## Componentes
 
-```text
-.
-├── app/
-│   ├── build.gradle.kts       # Configuración del módulo de la aplicación (SDK 35, Jetpack Compose)
-│   ├── proguard-rules.pro
-│   └── src/
-│       ├── main/              # Código fuente Kotlin, recursos Compose y AndroidManifest.xml
-│       └── test/              # 10 Pruebas unitarias de seguridad y ciclo de vida de claves
-├── gradle/
-│   └── wrapper/
-│       ├── gradle-wrapper.jar
-│       └── gradle-wrapper.properties  # Gradle 8.10.2
-├── .github/
-│   └── workflows/
-│       └── android.yml        # Flujo de CI/CD para compilación automática en GitHub Actions
-├── build.gradle.kts           # Configuración raíz de plugins (AGP 8.7.2, Kotlin 2.0.21)
-├── settings.gradle.kts        # Declaración de repositorios (Google, MavenCentral) y módulo :app
-├── gradle.properties
-├── gradlew                    # Script ejecutable de Gradle para Linux / macOS
-├── gradlew.bat                # Script de Gradle para Windows
-└── README.md
-```
+| Componente | Ubicación | Estado verificable |
+|---|---|---|
+| PWA VEL CORE / VEL MÓVIL | Repositorio `vel-core-cloudflare-01` | Compilación y pruebas automatizadas aprobadas en GitHub Actions; la prueba en dos teléfonos reales sigue pendiente |
+| Worker/API | Cloudflare, desde `vel-core-cloudflare-01` | El paquete supera el dry-run de Wrangler; el despliegue real se verifica por separado |
+| Relay WebSocket | Este repositorio, `relay-server.ts` | Pruebas automatizadas y comprobación TypeScript aprobadas en GitHub Actions |
+| Aplicación Android nativa | `app/` | Hay código y configuración Gradle; no se debe afirmar que existe un APK compilado y probado hasta que una compilación Android lo demuestre |
 
----
+## Relay en Render
 
-## Requisitos de Entorno para Compilación Nativa
+El servicio Relay utiliza Node.js, Express y WebSocket.
 
-- **JDK:** Java Development Kit 17 (Temurin o OpenJDK 17).
-- **Android SDK:** API Level 35 (Build-tools 35.0.0).
-- **Gradle:** 8.10.2 (incluido vía Gradle Wrapper).
-- **Arquitectura de Dispositivos Soportada:** Android 8.0 (API 26) o superior (ARM64, x86_64).
+- Build Command: `npm install`
+- Start Command: `npm start`
+- Health Check Path: `/health`
 
----
+Variables de entorno:
+- `FIREBASE_PROJECT_ID`
+- `FIREBASE_SERVICE_ACCOUNT` (secreto; nunca guardar su contenido en Git)
+- `RELAY_ALLOWED_ORIGINS`
 
-## Comandos de Compilación
+El endpoint `/health` debe informar el estado del proceso y el diagnóstico de Firestore. Que el proceso esté activo no basta para confirmar conectividad con Firestore: comprobar que `firestoreReadConnectivity` indique `CONNECTED`.
 
-### 1. Ejecutar Suite de Pruebas Unitarias de Seguridad (10 Tests)
-```bash
-./gradlew testDebugUnitTest --stacktrace
-```
+## Validación automatizada del Relay
 
-### 2. Generar APK Debug Instalable
-```bash
-./gradlew assembleDebug --stacktrace
-```
-*Ubicación del APK generado:*  
-`app/build/outputs/apk/debug/app-debug.apk`
+El flujo actual `.github/workflows/relay-validation.yml` ejecuta:
+- instalación de dependencias;
+- pruebas de integración del Relay;
+- comprobación TypeScript;
+- verificación del comando de inicio utilizado por Render.
 
----
+Que estas pruebas pasen valida el código en el entorno automatizado. No demuestra por sí solo que Render esté desplegado, que Firestore esté accesible en producción ni que dos teléfonos estén conectados.
 
-## Integración Continua (GitHub Actions)
+## Subproyecto Android
 
-El repositorio incluye el archivo `.github/workflows/android.yml`. Al subir el proyecto a GitHub:
-1. GitHub Actions detectará automáticamente el archivo de configuración.
-2. Descargará JDK 17 y las dependencias de Android SDK 35.
-3. Ejecutará automáticamente `./gradlew testDebugUnitTest` y `./gradlew assembleDebug`.
-4. El archivo `app-debug.apk` estará disponible para descarga directa en la pestaña **Actions** -> **Artifacts** de tu repositorio.
+La carpeta `app/` contiene un proyecto Android con Kotlin y Jetpack Compose. La documentación de compilación debe considerarse orientativa hasta que se ejecute y apruebe una compilación real con JDK y Android SDK compatibles.
 
----
+En el estado actual del repositorio, el único flujo de GitHub Actions visible es `relay-validation.yml`; no hay un flujo `android.yml` que compile y publique un APK. Por tanto, no se debe asumir que hay un APK disponible en los artefactos de Actions.
 
-## Despliegue en Teléfonos Android
+## Principios de VEL
 
-1. Descargar o transferir `app-debug.apk` a los dos dispositivos.
-2. Habilitar la instalación de aplicaciones de origen desconocido.
-3. Instalar el mismo APK en ambos teléfonos:
-   - **Teléfono 1:** Seleccionar rol **VEL CORE**.
-   - **Teléfono 2:** Seleccionar rol **VEL MÓVIL (Terminal)**.
-4. Conectar ambos al mismo servidor Relay ingresando la URL en la pantalla inicial de configuración.
+- CORE conserva los datos personales.
+- MÓVIL solo mantiene la copia temporal necesaria para el envío y la elimina tras confirmación de CORE.
+- El Relay transporta datos cifrados y no debe persistir contenido personal en disco, logs ni bases de datos.
+- Si la entrega no puede confirmarse, VEL informa el fallo o estado desconocido; no crea una cola persistente ni envía automáticamente más tarde.
+- La revocación y el reemplazo del móvil se gestionan desde CORE. Si no hay conexión, el estado queda pendiente o desconocido hasta recibir confirmación.
+
+## Repositorios
+
+- PWA y Worker: `https://github.com/pb927057-lgtm/vel-core-cloudflare-01`
+- Relay y subproyecto Android: `https://github.com/pb927057-lgtm/server-vel`
