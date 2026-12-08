@@ -14,7 +14,8 @@ import {
 } from './shared/deviceAuthService';
 import {
   generateDeviceCryptoMaterial,
-  generateRandomDeviceId
+  generateRandomDeviceId,
+  signTechnicalChallenge
 } from './src/crypto/deviceCrypto';
 
 function withTimeout<T>(promise: Promise<T>, ms: number, errorMsg: string): Promise<T> {
@@ -98,6 +99,8 @@ function createMemoryDeviceStore() {
   return { store, devices, links, authorizations, subscribers };
 }
 
+const signingKeysByDeviceId = new Map<string, CryptoKey>();
+
 async function authenticateDirectSocket(
   serverUrl: string,
   device: DeviceRecord,
@@ -111,16 +114,27 @@ async function authenticateDirectSocket(
       ws.on('message', (raw) => {
         const msg = JSON.parse(raw.toString());
         if (msg.type === 'AUTH_CHALLENGE') {
-          ws.send(
-            JSON.stringify({
-              type: 'AUTH',
-              deviceId: device.deviceId,
-              role: device.role,
-              pairedCoreId: pairedCoreId ?? null,
-              firebaseIdToken: token,
-              timestamp: Date.now()
-            })
-          );
+          const privateKey = signingKeysByDeviceId.get(device.deviceId);
+          if (!privateKey) {
+            reject(new Error(`No hay clave privada de prueba para ${device.deviceId}`));
+            return;
+          }
+          const timestamp = Date.now();
+          const canonical = `VEL-RELAY-AUTH-v1|${msg.challenge}|${device.deviceId}|${timestamp}`;
+          void signTechnicalChallenge(privateKey, canonical).then((signatureBase64) => {
+            ws.send(
+              JSON.stringify({
+                type: 'AUTH',
+                deviceId: device.deviceId,
+                role: device.role,
+                pairedCoreId: pairedCoreId ?? null,
+                firebaseIdToken: token,
+                challenge: msg.challenge,
+                signatureBase64,
+                timestamp
+              })
+            );
+          }).catch(reject);
         } else if (msg.type === 'AUTH_SUCCESS') {
           resolve();
         } else if (msg.type === 'AUTH_ERROR') {
@@ -191,6 +205,8 @@ async function runAllRelayTests() {
 
   const coreMat = await generateDeviceCryptoMaterial('CORE');
   const termMat = await generateDeviceCryptoMaterial('TERMINAL');
+  signingKeysByDeviceId.set(coreMat.deviceId, coreMat.signingKeyPair.privateKey);
+  signingKeysByDeviceId.set(termMat.deviceId, termMat.signingKeyPair.privateKey);
   const nowIso = new Date().toISOString();
 
   const coreRec: DeviceRecord = {
@@ -409,6 +425,7 @@ async function runAllRelayTests() {
     coreWs = await authenticateDirectSocket(serverUrl, coreRec, 'tok-uid-core-1', null, validHeaders);
 
     const unrelatedMat = await generateDeviceCryptoMaterial('TERMINAL');
+    signingKeysByDeviceId.set(unrelatedMat.deviceId, unrelatedMat.signingKeyPair.privateKey);
     const unrelatedTerminal: DeviceRecord = {
       ...termRec,
       deviceId: unrelatedMat.deviceId,
@@ -519,6 +536,8 @@ async function runAllRelayTests() {
 
     const coreSubMat = await generateDeviceCryptoMaterial('CORE');
     const termSubMat = await generateDeviceCryptoMaterial('TERMINAL');
+    signingKeysByDeviceId.set(coreSubMat.deviceId, coreSubMat.signingKeyPair.privateKey);
+    signingKeysByDeviceId.set(termSubMat.deviceId, termSubMat.signingKeyPair.privateKey);
     const linkSubId = 'LNK-SUB-TEST-01';
     const subNowIso = new Date().toISOString();
 
