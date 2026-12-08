@@ -750,7 +750,7 @@ export class VelRelayServer {
     const firebaseIdToken = String(msg.firebaseIdToken || '').trim();
     const challenge = msg.challenge ? String(msg.challenge).trim() : '';
     const signatureBase64 = msg.signatureBase64 ? String(msg.signatureBase64).trim() : '';
-    const timestamp = Number(msg.timestamp || Date.now());
+    const timestamp = Number(msg.timestamp);
     const requestedPairedCoreId = msg.pairedCoreId ? String(msg.pairedCoreId).trim() : null;
 
     if (!deviceId || (role !== 'CORE' && role !== 'TERMINAL') || !isValidDeviceIdForRole(deviceId, role)) {
@@ -773,13 +773,39 @@ export class VelRelayServer {
       return;
     }
 
-    if (challenge && pending && challenge !== pending.challenge) {
+    if (!pending || !challenge || challenge !== pending.challenge) {
+      this.logEvent('AUTH_REJECTED_CHALLENGE', { deviceId });
       this.sendJson(ws, {
         type: 'AUTH_ERROR',
         error: 'CHALLENGE_MISMATCH',
-        message: 'El código de sesión no coincide.'
+        message: 'El desafío de autenticación falta, expiró o no coincide.'
       });
       ws.close(4001, 'Challenge mismatch');
+      return;
+    }
+
+    if (!signatureBase64) {
+      this.logEvent('AUTH_REJECTED_MISSING_SIGNATURE', { deviceId });
+      this.sendJson(ws, {
+        type: 'AUTH_ERROR',
+        error: 'MISSING_DEVICE_SIGNATURE',
+        message: 'Se requiere la firma criptográfica del dispositivo.'
+      });
+      ws.close(4001, 'Missing device signature');
+      return;
+    }
+
+    if (
+      !Number.isSafeInteger(timestamp) ||
+      Math.abs(Date.now() - timestamp) > this.options.maxClockSkewMs
+    ) {
+      this.logEvent('AUTH_REJECTED_TIMESTAMP', { deviceId });
+      this.sendJson(ws, {
+        type: 'AUTH_ERROR',
+        error: 'INVALID_AUTH_TIMESTAMP',
+        message: 'La marca temporal de autenticación no es válida.'
+      });
+      ws.close(4001, 'Invalid auth timestamp');
       return;
     }
 
@@ -851,24 +877,32 @@ export class VelRelayServer {
       return;
     }
 
-    // Si el cliente envió firma ECDSA opcional, verificarla; si no la envió, el token Firebase + authUid ya autentica al dispositivo.
-    if (signatureBase64 && challenge && device.signingPublicKeySpkiBase64) {
-      const canonical = `VEL-RELAY-AUTH-v1|${challenge}|${deviceId}|${timestamp}`;
-      const signatureOk = await verifyEcdsaAuthProof(
-        device.signingPublicKeySpkiBase64,
-        signatureBase64,
-        canonical
-      );
-      if (!signatureOk) {
-        this.logEvent('AUTH_REJECTED_BAD_SIGNATURE', { deviceId });
-        this.sendJson(ws, {
-          type: 'AUTH_ERROR',
-          error: 'INVALID_SIGNATURE',
-          message: 'La firma del dispositivo no es válida.'
-        });
-        ws.close(4001, 'Invalid signature');
-        return;
-      }
+    if (!device.signingPublicKeySpkiBase64) {
+      this.logEvent('AUTH_REJECTED_MISSING_SIGNING_KEY', { deviceId });
+      this.sendJson(ws, {
+        type: 'AUTH_ERROR',
+        error: 'MISSING_DEVICE_SIGNING_KEY',
+        message: 'El dispositivo no tiene una clave pública de firma registrada.'
+      });
+      ws.close(4003, 'Missing device signing key');
+      return;
+    }
+
+    const canonical = `VEL-RELAY-AUTH-v1|${challenge}|${deviceId}|${timestamp}`;
+    const signatureOk = await verifyEcdsaAuthProof(
+      device.signingPublicKeySpkiBase64,
+      signatureBase64,
+      canonical
+    );
+    if (!signatureOk) {
+      this.logEvent('AUTH_REJECTED_BAD_SIGNATURE', { deviceId });
+      this.sendJson(ws, {
+        type: 'AUTH_ERROR',
+        error: 'INVALID_SIGNATURE',
+        message: 'La firma del dispositivo no es válida.'
+      });
+      ws.close(4001, 'Invalid signature');
+      return;
     }
 
     let activeLink: DeviceLinkRecord | null = authCheck.link || null;
