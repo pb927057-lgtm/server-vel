@@ -532,23 +532,37 @@ async function runAllRelayTests() {
     });
     auxiliaryServers.push(server2);
     const port2 = await server2.start();
-    const blockedAfterRestart = await new Promise<boolean>((resolve) => {
+    const blockedAfterRestart = await new Promise<boolean>((resolve, reject) => {
       const s = new WebSocket(`ws://127.0.0.1:${port2}`, { headers: validHeaders });
       s.on('message', (raw) => {
         const m = JSON.parse(raw.toString());
         if (m.type === 'AUTH_CHALLENGE') {
-          s.send(
-            JSON.stringify({
+          const privateKey = signingKeysByDeviceId.get(termRec.deviceId);
+          if (!privateKey) {
+            reject(new Error('Falta la clave privada de firma para comprobar la revocación.'));
+            return;
+          }
+          const timestamp = Date.now();
+          const canonical = `VEL-RELAY-AUTH-v1|${m.challenge}|${termRec.deviceId}|${timestamp}`;
+          void signTechnicalChallenge(privateKey, canonical).then((signatureBase64) => {
+            s.send(JSON.stringify({
               type: 'AUTH',
               deviceId: termRec.deviceId,
               role: 'TERMINAL',
               firebaseIdToken: 'tok-uid-term-1',
-              timestamp: Date.now()
-            })
-          );
+              challenge: m.challenge,
+              signatureBase64,
+              timestamp
+            }));
+          }).catch(reject);
+        } else if (m.type === 'AUTH_ERROR' && m.error === 'DEVICE_REVOKED') {
+          resolve(true);
         }
       });
-      s.on('close', (c) => resolve(c === 4003));
+      s.on('error', reject);
+      s.on('close', (code) => {
+        if (code !== 4003) resolve(false);
+      });
     });
     if (!blockedAfterRestart) throw new Error('Terminal revocado no fue bloqueado tras reinicio');
     await server2.stop();
