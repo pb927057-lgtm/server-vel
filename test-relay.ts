@@ -266,6 +266,39 @@ async function runAllRelayTests() {
     if (!badOriginRejected) throw new Error('Origen no autorizado debió ser rechazado');
     console.log(' -> PASÓ: Origen no autorizado rechazado.');
 
+    console.log('\n[PRUEBA 1B] Rechazo de autenticación sin firma privada del dispositivo...');
+    const missingSignatureRejected = await withTimeout(
+      new Promise<boolean>((resolve, reject) => {
+        const s = new WebSocket(serverUrl, { headers: validHeaders });
+        s.on('message', (raw) => {
+          const d = JSON.parse(raw.toString());
+          if (d.type === 'AUTH_CHALLENGE') {
+            s.send(JSON.stringify({
+              type: 'AUTH',
+              deviceId: coreRec.deviceId,
+              role: coreRec.role,
+              firebaseIdToken: 'tok-uid-core-1',
+              challenge: d.challenge,
+              timestamp: Date.now()
+            }));
+          } else if (d.type === 'AUTH_ERROR') {
+            s.close();
+            resolve(d.error === 'MISSING_DEVICE_SIGNATURE');
+          } else if (d.type === 'AUTH_SUCCESS') {
+            s.close();
+            resolve(false);
+          }
+        });
+        s.on('error', reject);
+      }),
+      3000,
+      'Rechazo de autenticación sin firma'
+    );
+    if (!missingSignatureRejected) {
+      throw new Error('El Relay aceptó o no rechazó una autenticación sin firma del dispositivo.');
+    }
+    console.log(' -> PASÓ: Firebase Token por sí solo no sustituye la firma ECDSA del dispositivo.');
+
     console.log('\n[PRUEBA 2] Autenticación directa con Firebase Token y emparejamiento 1-paso de 6 dígitos...');
     coreWs = await authenticateDirectSocket(serverUrl, coreRec, 'tok-uid-core-1', null, validHeaders);
     termWs = await authenticateDirectSocket(serverUrl, termRec, 'tok-uid-term-1', null, validHeaders);
